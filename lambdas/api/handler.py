@@ -94,11 +94,41 @@ _PUBLIC_COPY_KW = dict(
 )
 
 
+def _presign_get(key: str, expires: int = 900) -> str:
+    return _s3().generate_presigned_url(
+        "get_object", Params={"Bucket": _bucket(), "Key": key}, ExpiresIn=expires,
+    )
+
+
+def _attach_thumb_urls(item: dict) -> None:
+    """Mutating decorator: presigned thumbUrl per version + deck-level
+    thumbUrl for the current version. Deck objects are no longer publicly
+    readable through CloudFront, so every asset the SPA renders comes from
+    a short-lived presigned URL minted behind the JWT authorizer."""
+    cur = item.get("currentVersion")
+    for v in item.get("versions", []):
+        tk = v.get("thumbnailKey")
+        if tk:
+            v["thumbUrl"] = _presign_get(tk)
+            if v.get("n") == cur:
+                item["thumbUrl"] = v["thumbUrl"]
+
+
 def handler(event, context=None):
     method = _method(event)
     path = _path(event)
     qs = event.get("queryStringParameters") or {}
     repo = _repo()
+
+    # --- play (presigned deck HTML for the sandboxed iframe) ---
+    if method == "GET" and _pid(event) and path.endswith(f"/decks/{_pid(event)}/play"):
+        item = repo.get(_pid(event))
+        if not item or dm.deck_type(item) != "deck":
+            return _resp(404, {"error": "not found"})
+        n = int(qs.get("version") or item["currentVersion"])
+        if not any(v["n"] == n for v in item["versions"]):
+            return _resp(404, {"error": "version not found"})
+        return _resp(200, {"playUrl": _presign_get(dm.slide_key(item["deckId"], n))})
 
     # --- groups ---
     if method == "GET" and path == "/api/groups":
@@ -117,7 +147,7 @@ def handler(event, context=None):
         for status in ("active", "archived"):
             for d in repo.list_by_status(status):
                 if dm.deck_type(d) == "deck" and d.get("group") == gid:
-                    repo.put(dm.set_group(d, None, now_iso()))
+                    repo.update_deck_attrs(d["deckId"], {"group": None}, now_iso())
         repo.delete(dm.group_pk(gid))
         return _resp(200, {"ok": True})
 
@@ -127,8 +157,7 @@ def handler(event, context=None):
         item = repo.query_by_alias(alias)
         if not item:
             return _resp(404, {"error": "not found"})
-        for v in item["versions"]:
-            v["url"] = "/" + dm.slide_key(item["deckId"], v["n"])
+        _attach_thumb_urls(item)
         return _resp(200, item)
 
     # --- deck group/alias assignment (before generic PUT) ---
@@ -139,7 +168,7 @@ def handler(event, context=None):
         gid = _body(event).get("groupId")
         if gid is not None and repo.get(dm.group_pk(gid)) is None:
             return _resp(400, {"error": "group does not exist"})
-        repo.put(dm.set_group(item, gid, now_iso()))
+        repo.update_deck_attrs(item["deckId"], {"group": gid}, now_iso())
         return _resp(200, {"ok": True})
 
     if method == "PUT" and path.endswith("/alias"):
@@ -152,7 +181,7 @@ def handler(event, context=None):
             old = item.get("alias")
             if old:
                 repo.release_alias(old)
-            repo.put(dm.set_alias(item, None, now))
+            repo.update_deck_attrs(item["deckId"], {"alias": None}, now)
             return _resp(200, {"ok": True})
         # slugify("") returns the "deck" fallback, so an empty/whitespace
         # alias would silently be accepted. Reject up front.
@@ -174,7 +203,7 @@ def handler(event, context=None):
         # personal tool.
         if old:
             repo.release_alias(old)
-        repo.put(dm.set_alias(item, alias, now))
+        repo.update_deck_attrs(item["deckId"], {"alias": alias}, now)
         return _resp(200, {"ok": True})
 
     # --- public resolve (unauthenticated at APIGW) ---
@@ -184,7 +213,8 @@ def handler(event, context=None):
         if not res:
             return _resp(404, {"error": "not found"})
         owner = repo.get(res["ownerDeckId"])
-        if not owner:
+        if not owner or owner.get("publicToken") != token:
+            # Stale reservation (unshared/re-shared/deleted deck): treat as gone.
             return _resp(404, {"error": "not found"})
         try:
             repo.increment_views(token, now_iso()[:10])
@@ -226,24 +256,69 @@ def handler(event, context=None):
         token = secrets.token_urlsafe(12)
         while not repo.reserve_public(token, item["deckId"], n, now_iso()):
             token = secrets.token_urlsafe(12)
-        _s3().copy_object(
-            Bucket=_bucket(),
-            CopySource={"Bucket": _bucket(), "Key": dm.slide_key(item["deckId"], n)},
-            Key=f"public/{token}/index.html",
-            **_PUBLIC_COPY_KW,
-        )
-        repo.put(dm.set_public_token(item, token, now_iso()))
+        # Install the token BEFORE publishing the snapshot, guarded on "no
+        # token yet": a concurrent share (or a hard delete) makes this fail
+        # cleanly, and we compensate by releasing the unused reservation —
+        # no orphaned live /public/ snapshot can exist for a token the deck
+        # never adopted.
+        if not repo.update_deck_attrs(
+            item["deckId"], {"publicToken": token}, now_iso(),
+            expect={"publicToken": None},
+        ):
+            repo.release_public(token)
+            fresh = repo.get(item["deckId"], consistent=True)
+            existing = (fresh or {}).get("publicToken")
+            if existing:
+                return _resp(200, {"token": existing, "url": f"/p/{existing}"})
+            return _resp(409, {"error": "share conflict, retry"})
+        try:
+            _s3().copy_object(
+                Bucket=_bucket(),
+                CopySource={"Bucket": _bucket(), "Key": dm.slide_key(item["deckId"], n)},
+                Key=f"public/{token}/index.html",
+                **_PUBLIC_COPY_KW,
+            )
+        except Exception:
+            # Copy failed (e.g. abandoned upload left no source object) or
+            # outcome unknown. Compensate in resilience order: clear the
+            # deck's token FIRST (conditional, so we never clear someone
+            # else's) — once that lands, a retry mints a fresh share even
+            # if the S3/reservation cleanup below fails. Each cleanup step
+            # is independent so one failure doesn't skip the others.
+            repo.update_deck_attrs(item["deckId"], {"publicToken": None}, now_iso(),
+                                   expect={"publicToken": token})
+            try:
+                _delete_prefix(f"public/{token}/")
+            finally:
+                repo.release_public(token)
+            return _resp(502, {"error": "snapshot copy failed, retry share"})
+        # Post-copy ownership re-check (strongly consistent): an unshare
+        # that ran between our token install and the copy has already
+        # swept public/{token}/ — our late copy would silently republish
+        # it. If we no longer own the token, undo the copy and fail.
+        fresh = repo.get(item["deckId"], consistent=True)
+        if not fresh or fresh.get("publicToken") != token:
+            _delete_prefix(f"public/{token}/")
+            repo.release_public(token)
+            return _resp(409, {"error": "share revoked concurrently"})
         return _resp(200, {"token": token, "url": f"/p/{token}"})
 
     if method == "DELETE" and path.endswith("/share"):
-        item = repo.get(_pid(event))
+        # Strongly consistent read: an eventual read can miss a token a
+        # concurrent share just installed, skipping revocation entirely
+        # while that share's post-copy ownership check still passes.
+        item = repo.get(_pid(event), consistent=True)
         if not item:
             return _resp(404, {"error": "not found"})
         token = item.get("publicToken")
         if token:
+            # Order matters: drop the deck's pointer first so the public
+            # resolver 404s immediately and a concurrent share's post-copy
+            # ownership check fails; then sweep objects and the reservation.
+            repo.update_deck_attrs(item["deckId"], {"publicToken": None}, now_iso(),
+                                   expect={"publicToken": token})
             _delete_prefix(f"public/{token}/")
             repo.release_public(token)
-            repo.put(dm.set_public_token(item, None, now_iso()))
         return _resp(200, {"ok": True})
 
     # --- views (must precede generic single-deck GET) ---
@@ -319,14 +394,14 @@ def handler(event, context=None):
             tok = d.get("publicToken")
             if tok:
                 d["viewCount"] = repo.get_views(tok)["total"]
+            _attach_thumb_urls(d)
         return _resp(200, {"decks": decks})
 
     if method == "GET" and _pid(event) and path.endswith("/" + _pid(event)):
         item = repo.get(_pid(event))
         if not item:
             return _resp(404, {"error": "not found"})
-        for v in item["versions"]:
-            v["url"] = "/" + dm.slide_key(item["deckId"], v["n"])
+        _attach_thumb_urls(item)
         return _resp(200, item)
 
     if method == "POST" and path == "/api/decks":
@@ -344,30 +419,44 @@ def handler(event, context=None):
             group = body.get("group")
             if group and repo.get(dm.group_pk(group)) is not None:
                 item = dm.set_group(item, group, now)
-        n = dm.next_version(item)
         # API owns version creation: persist the pending version BEFORE
         # returning the presigned URL, so a deck without a completed thumbnail
-        # is still playable / recoverable.
-        item = dm.add_pending_version(item, n, now)
-        repo.put(item)
+        # is still playable / recoverable. New decks are put whole (nothing
+        # to clobber yet); existing decks get an atomic list_append so the
+        # write cannot erase renderer-updated fields, retried on contention.
+        created = False
+        if repo.get(deck_id) is None:
+            candidate = dm.add_pending_version(item, dm.next_version(item), now)
+            if repo.create_deck(candidate):
+                created = True
+                n = candidate["currentVersion"]
+        if not created:
+            n = None
+            for _ in range(3):
+                fresh = repo.get(deck_id, consistent=True)
+                cand = dm.next_version(fresh)
+                if repo.append_pending_version(deck_id, cand, now):
+                    n = cand
+                    break
+            if n is None:
+                return _resp(409, {"error": "concurrent upload, retry"})
         return _resp(200, {"deckId": deck_id, "version": n, "uploadUrl": _upload_url(deck_id, n)})
 
     if method == "PUT" and path.endswith("/current"):
         item = repo.get(_pid(event))
         if not item:
             return _resp(404, {"error": "not found"})
-        try:
-            updated = dm.set_current(item, int(_body(event)["version"]), now_iso())
-        except ValueError as e:
-            return _resp(400, {"error": str(e)})
-        repo.put(updated)
+        n = int(_body(event)["version"])
+        if not any(v["n"] == n for v in item["versions"]):
+            return _resp(400, {"error": f"version {n} does not exist"})
+        repo.update_deck_attrs(item["deckId"], {"currentVersion": n}, now_iso())
         return _resp(200, {"ok": True})
 
     if method == "POST" and path.endswith("/restore"):
         item = repo.get(_pid(event))
         if not item:
             return _resp(404, {"error": "not found"})
-        repo.put(dm.set_status(item, "active", now_iso()))
+        repo.update_deck_attrs(item["deckId"], {"status": "active"}, now_iso())
         return _resp(200, {"ok": True})
 
     if method == "PUT" and _pid(event) and not any(
@@ -377,9 +466,17 @@ def handler(event, context=None):
         if not item:
             return _resp(404, {"error": "not found"})
         now = now_iso()
-        n = dm.next_version(item)
-        item = dm.add_pending_version(item, n, now)
-        repo.put(item)
+        n = None
+        for _ in range(3):
+            fresh = repo.get(item["deckId"], consistent=True)
+            if not fresh:
+                return _resp(404, {"error": "not found"})
+            cand = dm.next_version(fresh)
+            if repo.append_pending_version(item["deckId"], cand, now):
+                n = cand
+                break
+        if n is None:
+            return _resp(409, {"error": "concurrent upload, retry"})
         return _resp(200, {"deckId": item["deckId"], "version": n, "uploadUrl": _upload_url(item["deckId"], n)})
 
     if method == "DELETE" and _pid(event) and not path.endswith(("/download", "/share")):
@@ -388,6 +485,11 @@ def handler(event, context=None):
         if not item:
             return _resp(404, {"error": "not found"})
         if qs.get("hard") == "true":
+            # Delete the item FIRST: the thumbnail renderer gates every
+            # write on the item/version existing (conditional UpdateItem),
+            # so removing the row up front guarantees an in-flight render
+            # cannot regenerate artifacts after the prefix sweep below.
+            repo.delete(deck_id)
             for prefix in (f"slides/{deck_id}/", f"thumbnails/{deck_id}/", f"pdfs/{deck_id}/"):
                 _delete_prefix(prefix)
             token = item.get("publicToken")
@@ -397,9 +499,8 @@ def handler(event, context=None):
             alias = item.get("alias")
             if alias:
                 repo.release_alias(alias)
-            repo.delete(deck_id)
         else:
-            repo.put(dm.set_status(item, "archived", now_iso()))
+            repo.update_deck_attrs(deck_id, {"status": "archived"}, now_iso())
         return _resp(200, {"ok": True})
 
     return _resp(404, {"error": "no route"})

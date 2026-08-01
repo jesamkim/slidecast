@@ -130,12 +130,28 @@ class SlidecastStack(Stack):
             self, "ThumbFn",
             code=lambda_.DockerImageCode.from_image_asset(thumb_asset_path),
             memory_size=3008,
-            timeout=Duration.seconds(120),
+            # 120s was exceeded by long decks: capture waits for entry
+            # animations (~2s/slide), so a 28-slide deck needs ~2.5 min
+            # for thumbnail + full PDF. S3-event async invoke, so a
+            # generous ceiling costs nothing when unused.
+            timeout=Duration.seconds(300),
             ephemeral_storage_size=Size.mebibytes(2048),
             environment={"TABLE_NAME": table.table_name, "BUCKET_NAME": bucket.bucket_name},
         )
-        table.grant_read_write_data(thumb_fn)
-        bucket.grant_read_write(thumb_fn)
+        # Least privilege: this function executes untrusted deck HTML in
+        # Chromium (sandbox disabled inside the Lambda container), so a
+        # renderer escape must not translate into full store access. It
+        # only ever reads uploaded decks and writes derived artifacts,
+        # plus per-version metadata updates on the deck item.
+        bucket.grant_read(thumb_fn, "slides/*")
+        # Put + Delete on derived-artifact prefixes only: Delete exists so
+        # the renderer can compensate-remove an artifact it wrote after a
+        # concurrent hard delete swept the prefixes. Never on slides/*.
+        bucket.grant_put(thumb_fn, "thumbnails/*")
+        bucket.grant_put(thumb_fn, "pdfs/*")
+        bucket.grant_delete(thumb_fn, "thumbnails/*")
+        bucket.grant_delete(thumb_fn, "pdfs/*")
+        table.grant(thumb_fn, "dynamodb:GetItem", "dynamodb:UpdateItem")
         bucket.add_event_notification(
             s3.EventType.OBJECT_CREATED,
             s3n.LambdaDestination(thumb_fn),
@@ -168,6 +184,15 @@ class SlidecastStack(Stack):
                 methods=[apigw.HttpMethod.ANY],
                 integration=api_integration,
             )
+
+        # Play route is GET-only: registering it under ANY would let a
+        # wrong-method call fall through to the generic PUT (mint version)
+        # or DELETE (archive/hard-delete) deck branches in the handler.
+        http_api.add_routes(
+            path="/api/decks/{id}/play",
+            methods=[apigw.HttpMethod.GET],
+            integration=api_integration,
+        )
 
         # Views routes are GET-only. Restrict methods so DELETE/PUT do not
         # fall through to the generic deck handlers (which would archive the
@@ -228,6 +253,16 @@ class SlidecastStack(Stack):
                 "  var uri = req.uri;\n"
                 "  // Never rewrite API calls (separate behavior, but guard anyway)\n"
                 "  if (uri.startsWith('/api/')) { return req; }\n"
+                "  // Private data prefixes are NOT served through CloudFront.\n"
+                "  // Decks/thumbnails/PDFs reach clients only via short-lived\n"
+                "  // presigned URLs minted by the JWT-protected API; letting\n"
+                "  // these paths through would bypass login for anyone who\n"
+                "  // can guess a deckId + monotonically increasing version.\n"
+                "  // Public share snapshots live under /public/ by design.\n"
+                "  if (uri.startsWith('/slides/') || uri.startsWith('/thumbnails/')\n"
+                "      || uri.startsWith('/pdfs/')) {\n"
+                "    return { statusCode: 403, statusDescription: 'Forbidden' };\n"
+                "  }\n"
                 "  // Serve real files (anything with an extension) as-is\n"
                 "  var last = uri.split('/').pop();\n"
                 "  if (last.indexOf('.') !== -1) { return req; }\n"

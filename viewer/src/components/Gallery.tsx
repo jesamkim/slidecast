@@ -77,8 +77,14 @@ export function Gallery({ api, onLogout }: GalleryProps) {
     }, 2500);
   };
 
-  const play = (d: Deck) =>
-    setPlaying(`/slides/${d.deckId}/v${d.currentVersion}/index.html`);
+  const play = async (d: Deck) => {
+    try {
+      const { playUrl } = await api.playUrl(d.deckId);
+      setPlaying(playUrl);
+    } catch (err) {
+      console.error("play failed:", err);
+    }
+  };
 
   const q = query.toLowerCase();
   const shown = decks.filter(
@@ -253,7 +259,15 @@ export function Gallery({ api, onLogout }: GalleryProps) {
                   archived={archived}
                   groups={groups}
                   onPlay={() => play(d)}
-                  onVersions={() => setVersionsOf(d)}
+                  onVersions={async () => {
+                    // Re-fetch so presigned thumbUrls are fresh; the list
+                    // copy may be older than their 15-minute expiry.
+                    try {
+                      setVersionsOf(await api.getDeck(d.deckId));
+                    } catch {
+                      setVersionsOf(d);
+                    }
+                  }}
                   onMoveGroup={
                     archived ? undefined : (gid) => moveGroup(d.deckId, gid)
                   }
@@ -332,8 +346,13 @@ export function Gallery({ api, onLogout }: GalleryProps) {
                 setVersionsOf(null);
                 void reload();
               }}
-              onPlayVersion={(n) => {
-                setPlaying(`/slides/${versionsOf.deckId}/v${n}/index.html`);
+              onPlayVersion={async (n) => {
+                try {
+                  const { playUrl } = await api.playUrl(versionsOf.deckId, n);
+                  setPlaying(playUrl);
+                } catch (err) {
+                  console.error("play failed:", err);
+                }
                 setVersionsOf(null);
               }}
               onDownload={(n, fmt) => download(versionsOf.deckId, fmt, n)}

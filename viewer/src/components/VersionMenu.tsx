@@ -35,9 +35,9 @@ export function VersionMenu({
                 background: isCurrent ? "var(--surface-strong)" : "var(--surface)",
               }}
             >
-              {v.thumbnailKey ? (
+              {v.thumbUrl ? (
                 <img
-                  src={`/${v.thumbnailKey}`}
+                  src={v.thumbUrl}
                   alt=""
                   width={112}
                   style={{

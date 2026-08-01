@@ -97,9 +97,9 @@ export function DeckCard({
           overflow: "hidden",
         }}
       >
-        {cur?.thumbnailKey ? (
+        {cur?.thumbUrl ? (
           <img
-            src={`/${cur.thumbnailKey}`}
+            src={cur.thumbUrl}
             alt={deck.title}
             style={{
               width: "100%",

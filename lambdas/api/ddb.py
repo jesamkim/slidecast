@@ -15,9 +15,139 @@ class DeckRepo:
         clean = {k: v for k, v in item.items() if v is not None}
         self._table.put_item(Item=clean)
 
-    def get(self, deck_id: str) -> Optional[dict]:
-        resp = self._table.get_item(Key={"deckId": deck_id})
+    def get(self, deck_id: str, consistent: bool = False) -> Optional[dict]:
+        resp = self._table.get_item(Key={"deckId": deck_id}, ConsistentRead=consistent)
         return resp.get("Item")
+
+    def update_version_fields(self, deck_id: str, n: int, fields: dict, now_iso: str) -> bool:
+        """Atomically set fields on versions[i] where versions[i].n == n.
+
+        Concurrent writers (thumbnail vs pdf step, or two S3 events for
+        different versions of the same deck) each touch only their own
+        fields, so no read-modify-write of the whole item and no lost
+        updates. The list index is found from a read, but the condition
+        expression re-checks that versions[i].n is still n at write time,
+        so a concurrent versions-list mutation fails the write instead of
+        corrupting a neighboring version. Returns False when the deck or
+        version does not exist (or the index moved); callers retry or fall
+        back.
+        """
+        for _ in range(3):
+            # Strongly consistent read: an eventual read can miss the
+            # pending version the API just wrote and misreport "absent".
+            item = self.get(deck_id, consistent=True)
+            if not item:
+                return False
+            idx = next((i for i, v in enumerate(item.get("versions", [])) if v["n"] == n), None)
+            if idx is None:
+                return False
+            sets = [f"versions[{idx}].#f{k} = :v{k}" for k in range(len(fields))]
+            names = {f"#f{k}": name for k, name in enumerate(fields)}
+            values = {f":v{k}": value for k, value in enumerate(fields.values())}
+            values[":n"] = n
+            values[":now"] = now_iso
+            try:
+                self._table.update_item(
+                    Key={"deckId": deck_id},
+                    UpdateExpression="SET " + ", ".join(sets) + ", updatedAt = :now",
+                    ConditionExpression=f"versions[{idx}].n = :n",
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=values,
+                )
+                return True
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                # index moved under us (concurrent versions mutation): re-read and retry
+        return False
+
+    def create_deck(self, item: dict) -> bool:
+        """Conditional create: refuses to overwrite an existing deck, so two
+        concurrent first-uploads of the same slug can't clobber each other.
+        Returns False when the deck already exists (caller falls back to the
+        existing-deck append path).
+        """
+        clean = {k: v for k, v in item.items() if v is not None}
+        try:
+            self._table.put_item(
+                Item=clean,
+                ConditionExpression="attribute_not_exists(deckId)",
+            )
+            return True
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def update_deck_attrs(self, deck_id: str, fields: dict, now_iso: str,
+                          expect: Optional[dict] = None) -> bool:
+        """Atomically SET (or REMOVE, when the value is None) top-level deck
+        attributes. Replaces read-modify-write put() for simple mutations so
+        a stale full-item write can never clobber fields another writer (the
+        thumbnail renderer) just set. `expect` adds equality guards (value
+        None => attribute must be absent), e.g. {"publicToken": None} makes
+        a share install lose cleanly to a concurrent share instead of
+        leaking the earlier token. Returns False if the deck is gone or a
+        guard fails.
+        """
+        sets, removes = ["updatedAt = :now"], []
+        names, values = {}, {":now": now_iso}
+        for k, (name, value) in enumerate(fields.items()):
+            names[f"#a{k}"] = name
+            if value is None:
+                removes.append(f"#a{k}")
+            else:
+                sets.append(f"#a{k} = :v{k}")
+                values[f":v{k}"] = value
+        expr = "SET " + ", ".join(sets)
+        if removes:
+            expr += " REMOVE " + ", ".join(removes)
+        conds = ["attribute_exists(deckId)"]
+        for k, (name, value) in enumerate((expect or {}).items()):
+            names[f"#e{k}"] = name
+            if value is None:
+                conds.append(f"attribute_not_exists(#e{k})")
+            else:
+                conds.append(f"#e{k} = :e{k}")
+                values[f":e{k}"] = value
+        try:
+            self._table.update_item(
+                Key={"deckId": deck_id},
+                UpdateExpression=expr,
+                ConditionExpression=" AND ".join(conds),
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+            return True
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def append_pending_version(self, deck_id: str, n: int, now_iso: str) -> bool:
+        """Atomically append the pending version record and advance
+        currentVersion. The currentVersion < :n condition makes the append
+        idempotent against double-submits and keeps concurrent uploads from
+        both claiming the same n. Returns False when the deck is gone or n
+        is no longer ahead of currentVersion.
+        """
+        record = {"n": n, "createdAt": now_iso, "thumbnailKey": None,
+                  "sizeBytes": None, "slideCount": None, "pdfKey": None}
+        try:
+            self._table.update_item(
+                Key={"deckId": deck_id},
+                UpdateExpression=(
+                    "SET versions = list_append(versions, :rec), "
+                    "currentVersion = :n, updatedAt = :now"
+                ),
+                ConditionExpression="attribute_exists(deckId) AND currentVersion < :n",
+                ExpressionAttributeValues={":rec": [record], ":n": n, ":now": now_iso},
+            )
+            return True
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def list_by_status(self, status: str) -> list:
         items = []

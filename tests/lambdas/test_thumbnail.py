@@ -60,10 +60,16 @@ def test_handler_appends_version(monkeypatch):
     repo.put(new_deck_item("roadmap", "Roadmap", [], "t0"))
     event = {"Records": [{"s3": {"bucket": {"name": BUCKET}, "object": {"key": "slides/roadmap/v1/index.html"}}}]}
     t.handler(event)
+    # New contract (2026-08-01): the API pre-creates the pending version
+    # before issuing the upload URL, so a missing version means the deck
+    # is being deleted or the event is stale. The handler must NOT invent
+    # a version (that was the deck-resurrection path) — it skips.
     item = repo.get("roadmap")
-    assert item["currentVersion"] == 1
-    assert item["versions"][0]["thumbnailKey"] == "thumbnails/roadmap/v1.png"
-    assert s3.get_object(Bucket=BUCKET, Key="thumbnails/roadmap/v1.png")["Body"].read() == b"\x89PNG_fake"
+    assert item["currentVersion"] == 0
+    assert item["versions"] == []
+    # put-then-gate with compensation: the failed gate deletes the PNG
+    keys = [o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET).get("Contents", [])]
+    assert not any(k.startswith(("thumbnails/", "pdfs/")) for k in keys)
 
 
 @mock_aws
@@ -143,13 +149,13 @@ def test_handler_respects_parsed_version_out_of_order(monkeypatch):
     from ddb import DeckRepo
     from deck_model import new_deck_item, add_version
     repo = DeckRepo(TABLE, res)
-    # deck already at currentVersion=1; a v3 event arrives out of order
+    # deck already at currentVersion=1; a v3 event arrives but the API
+    # never recorded a pending v3 (stale/replayed event). New contract:
+    # the handler must not mint versions or bump currentVersion.
     item = add_version(new_deck_item("roadmap", "Roadmap", [], "t0"), "thumbnails/roadmap/v1.png", 10, "t1")
     repo.put(item)
     event = {"Records": [{"s3": {"bucket": {"name": BUCKET}, "object": {"key": "slides/roadmap/v3/index.html"}}}]}
     t.handler(event)
     got = repo.get("roadmap")
-    assert got["currentVersion"] == 3
-    v3 = next(v for v in got["versions"] if v["n"] == 3)
-    assert v3["thumbnailKey"] == "thumbnails/roadmap/v3.png"
-    assert s3.get_object(Bucket=BUCKET, Key="thumbnails/roadmap/v3.png")["Body"].read() == b"\x89PNG_fake"
+    assert got["currentVersion"] == 1
+    assert [v["n"] for v in got["versions"]] == [1]

@@ -4,9 +4,10 @@ export interface Version {
   // null while a freshly-uploaded version is still awaiting its thumbnail
   // from the thumbnail Lambda.
   thumbnailKey: string | null;
+  // presigned GET URL minted by the API (private bucket; no bare paths)
+  thumbUrl?: string;
   sizeBytes: number;
   slideCount?: number;
-  url?: string;
   pdfKey: string | null;
 }
 export interface Deck {
@@ -22,6 +23,7 @@ export interface Deck {
   alias: string | null;
   publicToken: string | null;
   viewCount?: number;
+  thumbUrl?: string;
 }
 export interface ViewStats {
   total: number;

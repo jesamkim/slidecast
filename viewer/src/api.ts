@@ -56,6 +56,10 @@ export function createApi(
     async getDeck(id: string): Promise<Deck> {
       return j(await fetch(`${baseUrl}/api/decks/${id}`, getInit()));
     },
+    async playUrl(id: string, version?: number): Promise<{ playUrl: string }> {
+      const q = version != null ? `?version=${version}` : "";
+      return j(await fetch(`${baseUrl}/api/decks/${id}/play${q}`, getInit()));
+    },
     async createUpload(
       filename: string,
       title?: string,

@@ -37,6 +37,7 @@ export function App() {
   const [ready, setReady] = useState(false);
   const [authed, setAuthed] = useState(false);
   const [aliasDeck, setAliasDeck] = useState<Deck | null>(null);
+  const [aliasPlayUrl, setAliasPlayUrl] = useState<string | null>(null);
   const [aliasError, setAliasError] = useState<string | null>(null);
   const [aliasLoading, setAliasLoading] = useState(false);
   const reloginPrompted = useRef(false);
@@ -79,6 +80,8 @@ export function App() {
       try {
         const d = await api.resolve(initialAlias);
         setAliasDeck(d);
+        const { playUrl } = await api.playUrl(d.deckId);
+        setAliasPlayUrl(playUrl);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setAliasError(msg.includes("404") ? "not-found" : "error");
@@ -188,7 +191,8 @@ export function App() {
       );
     }
     if (aliasDeck) {
-      const src = `/slides/${aliasDeck.deckId}/v${aliasDeck.currentVersion}/index.html`;
+      const src = aliasPlayUrl;
+      if (!src) return null;
       return (
         <Player
           src={src}

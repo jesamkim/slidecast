@@ -59,7 +59,9 @@ def capture_png(html_bytes: bytes) -> bytes:
                     page.evaluate("() => document.fonts && document.fonts.ready")
                 except Exception:
                     pass
-                page.wait_for_timeout(1000)
+                # Cover slides run entry transitions up to ~1.4s (accent gradient fade),
+                # so a 1s wait can capture a mid-fade frame.
+                page.wait_for_timeout(1800)
                 png = page.screenshot(type="png")
             finally:
                 browser.close()
@@ -166,6 +168,10 @@ def capture_pdf(html_bytes: bytes) -> bytes:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, **launch_kwargs)
             try:
+                # Do NOT emulate prefers-reduced-motion here: decks use partial opacity
+                # to carry meaning (dimmed Geo-tier bars, de-emphasised code lines), and
+                # their reduce rules force those to opacity:1, so the PDF would no longer
+                # match the screen.
                 page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
                 page.goto(f"file://{html_path}", wait_until="load", timeout=15000)
                 try:
@@ -201,7 +207,12 @@ def capture_pdf(html_bytes: bytes) -> bytes:
                     page.evaluate("""(idx) => {
                         const slides = [...document.querySelectorAll('.slide')];
                         slides.forEach((s, k) => s.classList.toggle('active', k === idx));
-                        // reveal every step in the active slide (final animation state)
+                        // Decks hook entry animations on `.entered` (the engine adds it
+                        // after a reflow, because slides are display:none until active).
+                        // We toggle .active directly, so without this the .rise/.bar-grow
+                        // start states stay at opacity:0 / scaleX(0) and the capture loses
+                        // titles, bars and labels.
+                        slides[idx].classList.add('entered');
                         slides[idx].querySelectorAll('[data-step]').forEach(el => {
                             el.classList.add('revealed');
                             el.style.opacity = '1';
@@ -209,7 +220,11 @@ def capture_pdf(html_bytes: bytes) -> bytes:
                             el.style.visibility = 'visible';
                         });
                     }""", i)
-                    page.wait_for_timeout(300)  # let layout/reveal settle
+                    # Wait out the longest entry transition: the densest slides stagger
+                    # bar delays to 1.16s on top of a 600ms grow, so they only settle at
+                    # ~1.76s. Capturing earlier freezes marks mid-growth. 2000ms keeps a
+                    # 32-slide deck near 70s, inside the 120s function timeout.
+                    page.wait_for_timeout(2000)
                     st = page.query_selector("#stage")
                     shots.append(st.screenshot(type="png"))
                     # Collect this slide's <a href> rects relative to #stage (pixel space).
@@ -247,23 +262,26 @@ def handler(event, context=None):
         html = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
         png = capture_png(html)
         tkey = dm.thumb_key(deck_id, n)
+        # API is the owner of deck/version creation; this function only
+        # fills per-version fields, atomically. It must NEVER create the
+        # deck item: a hard delete can land while we render, and a create
+        # fallback would resurrect the deck as a broken gallery entry.
+        # Ordering per artifact: put object FIRST, then the conditional
+        # metadata update — so metadata never points at an object that
+        # failed to write. When the update reports the deck/version gone
+        # (hard delete deletes the item, then sweeps prefixes), the
+        # just-written object may have landed after the sweep, so we
+        # compensate-delete it; the role's DeleteObject is scoped to the
+        # derived-artifact prefixes only.
         s3.put_object(
             Bucket=bucket, Key=tkey, Body=png, ContentType="image/png",
             CacheControl="public, max-age=31536000, immutable",
         )
-        item = repo.get(deck_id)
-        now = now_iso()
-        if item is None:
-            item = dm.new_deck_item(deck_id, deck_id, [], now)
-        # API is the owner of version creation; we just fill in thumbnail
-        # metadata on the existing pending version. If the S3 event races
-        # ahead of the API write, fall back to upsert_version so no data
-        # is lost.
-        try:
-            item = dm.set_version_thumbnail(item, n, tkey, len(html), now)
-        except KeyError:
-            item = dm.upsert_version(item, n, tkey, len(html), now)
-        repo.put(item)
+        if not repo.update_version_fields(
+            deck_id, n, {"thumbnailKey": tkey, "sizeBytes": len(html)}, now_iso()
+        ):
+            s3.delete_object(Bucket=bucket, Key=tkey)
+            continue
 
         pdf = capture_pdf(html)
         pkey = dm.pdf_key(deck_id, n)
@@ -271,6 +289,5 @@ def handler(event, context=None):
             Bucket=bucket, Key=pkey, Body=pdf, ContentType="application/pdf",
             CacheControl="public, max-age=31536000, immutable",
         )
-        latest = repo.get(deck_id) or item
-        latest = dm.set_version_pdf(latest, n, pkey, now_iso())
-        repo.put(latest)
+        if not repo.update_version_fields(deck_id, n, {"pdfKey": pkey}, now_iso()):
+            s3.delete_object(Bucket=bucket, Key=pkey)
