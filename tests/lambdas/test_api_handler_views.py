@@ -157,11 +157,37 @@ def test_decks_list_includes_view_count_for_public_deck(monkeypatch):
     h.handler(_evt("GET", f"/api/public/{tok}", pp={"token": tok}))
     h.handler(_evt("GET", f"/api/public/{tok}", pp={"token": tok}))
 
+    def fail_get_views(*_args, **_kwargs):
+        raise AssertionError("list route must not issue per-deck view reads")
+
+    monkeypatch.setattr("ddb.DeckRepo.get_views", fail_get_views)
     r = h.handler(_evt("GET", "/api/decks"))
     assert r["statusCode"] == 200
     decks = {d["deckId"]: d for d in json.loads(r["body"])["decks"]}
     assert decks["a"]["viewCount"] == 2
     assert decks["b"].get("viewCount", 0) == 0
+
+
+@mock_aws
+def test_decks_list_omits_view_count_when_batch_read_fails(monkeypatch):
+    res = boto3.resource("dynamodb", region_name="us-east-1")
+    s3 = boto3.client("s3", region_name="us-east-1")
+    _setup(res, s3)
+    monkeypatch.setenv("TABLE_NAME", TABLE); monkeypatch.setenv("BUCKET_NAME", BUCKET)
+    import handler as h; importlib.reload(h)
+    _seed(res, s3)
+    tok = json.loads(h.handler(_evt("PUT", "/api/decks/a/share", pp={"id": "a"}))["body"])["token"]
+
+    def fail_batch(*_args, **_kwargs):
+        raise RuntimeError("ddb down")
+
+    monkeypatch.setattr("ddb.DeckRepo.batch_get_views", fail_batch)
+    r = h.handler(_evt("GET", "/api/decks"))
+
+    assert r["statusCode"] == 200
+    deck = json.loads(r["body"])["decks"][0]
+    assert deck["publicToken"] == tok
+    assert "viewCount" not in deck
 
 
 @mock_aws

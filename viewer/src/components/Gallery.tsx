@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Deck, Group } from "../types";
 import type { createApi } from "../api";
 import { DeckCard } from "./DeckCard";
@@ -17,35 +17,112 @@ const isAuthError = (err: unknown) =>
 
 type Api = ReturnType<typeof createApi>;
 
+const DECK_CACHE_KEY = "slidecast:decks:v2:active:all";
+const DECK_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface DeckCache {
+  savedAt: number;
+  decks: Deck[];
+}
+
+const readDeckCache = (): DeckCache | null => {
+  try {
+    const raw = window.sessionStorage.getItem(DECK_CACHE_KEY);
+    if (!raw) return null;
+    const cached = JSON.parse(raw) as Partial<DeckCache>;
+    const age = Date.now() - (cached.savedAt ?? 0);
+    if (
+      typeof cached.savedAt !== "number" ||
+      !Array.isArray(cached.decks) ||
+      age < 0 ||
+      age >= DECK_CACHE_TTL_MS
+    ) {
+      return null;
+    }
+    return { savedAt: cached.savedAt, decks: cached.decks };
+  } catch {
+    return null;
+  }
+};
+
+const writeDeckCache = (decks: Deck[]) => {
+  try {
+    window.sessionStorage.setItem(
+      DECK_CACHE_KEY,
+      JSON.stringify({ savedAt: Date.now(), decks }),
+    );
+  } catch {
+    // Storage can be unavailable in restricted browsing modes.
+  }
+};
+
 export interface GalleryProps {
   api: Api;
   onLogout: () => void;
 }
 
 export function Gallery({ api, onLogout }: GalleryProps) {
-  const [decks, setDecks] = useState<Deck[]>([]);
+  const [initialCache] = useState<DeckCache | null>(readDeckCache);
+  const [decks, setDecks] = useState<Deck[]>(() => initialCache?.decks ?? []);
   const [groups, setGroups] = useState<Group[]>([]);
   const [status, setStatus] = useState<"active" | "archived">("active");
   const [query, setQuery] = useState("");
   const [playing, setPlaying] = useState<string | null>(null);
   const [versionsOf, setVersionsOf] = useState<Deck | null>(null);
   const [sharingOf, setSharingOf] = useState<Deck | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(initialCache === null);
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+
+  // Monotonic request id: every list fetch takes a ticket at ISSUE time and
+  // only the most recently issued request may commit its response. This
+  // kills two races with one mechanism: (a) a stale-scope response landing
+  // after the user switched status/group (worst case: active decks shown
+  // in the archived view, exposing hard-delete), and (b) same-scope
+  // overlap, e.g. a slow pdfReady poll response overwriting the fresher
+  // list a restore/delete just committed.
+  const listReqId = useRef(0);
+  // Commit-time scope check: refs always reflect the scope on screen, so a
+  // late reload() issued from a closure that captured an older scope cannot
+  // commit an off-screen deck set even though it holds the newest ticket.
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const groupRef = useRef(selectedGroup);
+  groupRef.current = selectedGroup;
+
+  // Latest-reload ref: deferred callers (post-upload timer) go through this
+  // so they always refresh the scope the user is CURRENTLY viewing.
+  const reloadRef = useRef<() => Promise<void>>(async () => {});
 
   const reload = async (
     s: "active" | "archived" = status,
     g: string | null = selectedGroup,
   ) => {
+    // Issue-time guard: a caller whose closure captured an older scope must
+    // not take a ticket at all — otherwise it would invalidate the correct
+    // in-flight refresh (ticket theft) and both responses would be dropped,
+    // leaving a stale list on screen with no follow-up fetch.
+    if (s !== statusRef.current || g !== groupRef.current) return;
+    const ticket = ++listReqId.current;
     setLoading(true);
     try {
       const groupParam = g === null ? undefined : g;
       const ds = await api.listDecks(s, groupParam);
+      if (ticket !== listReqId.current) return;
+      if (s !== statusRef.current || g !== groupRef.current) return;
       setDecks(ds);
+      // Cache ONLY the default scope (active, all groups): the initial
+      // paint always hydrates that scope, so persisting an archived or
+      // group-filtered result would resurface the wrong deck set (and
+      // archived decks with active-only actions) after a reload.
+      if (s === "active" && g === null) writeDeckCache(ds);
+    } catch {
+      // Keep the last rendered list, including a fresh session cache.
     } finally {
       setLoading(false);
     }
   };
+
+  reloadRef.current = () => reload(status, selectedGroup);
 
   const reloadGroups = async () => {
     try {
@@ -66,14 +143,46 @@ export function Gallery({ api, onLogout }: GalleryProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, selectedGroup]);
 
+  // PDF generation is asynchronous (thumbnail Lambda writes pdfKey last,
+  // ~2s per slide), so a freshly uploaded deck lists pdfReady=false long
+  // after the one-shot post-upload reload. Poll with a bounded backoff
+  // while any visible deck is still rendering, then stop — without this
+  // the download button stays disabled until a manual refresh.
+  useEffect(() => {
+    if (!decks.some((d) => d.pdfReady === false)) return;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const tick = () => {
+      if (cancelled || attempt >= 10) return;
+      attempt += 1;
+      timer = setTimeout(() => {
+        // Poll the scope this effect was armed for; the scope-generation
+        // guard in reload() drops the response if the user has switched
+        // status/group meanwhile (and this effect is re-created below).
+        void reload(status, selectedGroup).then(() => {
+          if (!cancelled) tick();
+        });
+      }, Math.min(4000 + attempt * 2000, 15000));
+    };
+    tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [decks.some((d) => d.pdfReady === false), status, selectedGroup]);
+
   const upload = async (file: File) => {
     const title = file.name.replace(/\.html?$/i, "");
     const g =
       selectedGroup && selectedGroup !== "__unassigned__" ? selectedGroup : undefined;
     const { uploadUrl } = await api.createUpload(file.name, title, [], g);
     await api.uploadFile(uploadUrl, file);
+    // Refresh whatever scope the user is on when the timer fires; the
+    // request-id guard drops this response if anything fresher was issued.
     setTimeout(() => {
-      void reload();
+      void reloadRef.current();
     }, 2500);
   };
 
@@ -259,13 +368,25 @@ export function Gallery({ api, onLogout }: GalleryProps) {
                   archived={archived}
                   groups={groups}
                   onPlay={() => play(d)}
+                  onRefreshThumb={async () => {
+                    try {
+                      const detail = await api.getDeck(d.deckId);
+                      const cur = detail.versions?.find(
+                        (v) => v.n === detail.currentVersion,
+                      );
+                      return cur?.thumbUrl ?? detail.thumbUrl ?? null;
+                    } catch {
+                      return null;
+                    }
+                  }}
                   onVersions={async () => {
                     // Re-fetch so presigned thumbUrls are fresh; the list
                     // copy may be older than their 15-minute expiry.
                     try {
-                      setVersionsOf(await api.getDeck(d.deckId));
+                      const detail = await api.getDeck(d.deckId);
+                      if (detail.versions) setVersionsOf(detail);
                     } catch {
-                      setVersionsOf(d);
+                      // Leave the menu closed when the detail request fails.
                     }
                   }}
                   onMoveGroup={

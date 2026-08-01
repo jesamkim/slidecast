@@ -17,7 +17,7 @@ export function VersionMenu({
       <div style={{ fontSize: 20, fontWeight: 700, letterSpacing: "-0.01em", marginBottom: 6 }}>
         버전 히스토리
       </div>
-      {deck.versions
+      {(deck.versions ?? [])
         .slice()
         .reverse()
         .map((v) => {
@@ -40,6 +40,8 @@ export function VersionMenu({
                   src={v.thumbUrl}
                   alt=""
                   width={112}
+                  height={63}
+                  decoding="async"
                   style={{
                     borderRadius: 8,
                     aspectRatio: "16 / 9",

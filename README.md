@@ -14,6 +14,7 @@
 
 - 배포 대상: AWS (리전 `us-east-1`), CloudFront + Cognito + API Gateway + Lambda + DynamoDB + S3
 - 스택: React + Vite + TypeScript(뷰어), Python Lambda(백엔드), AWS CDK(IaC)
+- 현재 버전은 갤러리 하단 footer에 표시된다(`viewer/package.json` 기준, 빌드 시 주입)
 
 ![Slidecast 갤러리](assets/screenshot-gallery.png)
 
@@ -25,9 +26,14 @@
 
 - ALB/퍼블릭 인바운드 없음. S3는 완전 프라이빗, CloudFront OAC로만 접근.
 - `/api`는 전부 Cognito JWT authorizer 뒤. 뷰어는 id_token을 Bearer로 전송.
+- **덱 객체는 CloudFront로 직접 서빙되지 않는다** (v1.1.0): `/slides|/thumbnails|/pdfs`
+  직접 접근은 403이며, 재생·썸네일·다운로드는 전부 JWT 뒤 API가 발급하는
+  단기 presigned URL로만 제공된다. 공개 스냅샷(`/public/{token}/`)만 예외.
 - 덱은 버전 관리: `slides/{deckId}/v{n}/index.html`, `thumbnails/{deckId}/v{n}.png`.
 - 버전 번호는 단조 증가(`max(n)+1`) — 롤백 후 재업로드해도 이전 버전을 덮어쓰지 않음.
-- 버전 레코드는 API가 업로드 시점에 생성(권위), 썸네일 Lambda는 thumbnailKey만 채움.
+- 버전 레코드는 API가 업로드 시점에 생성(권위), 썸네일 Lambda는 파생 필드만
+  조건부 UpdateItem으로 원자 갱신한다(전체 아이템 덮어쓰기 없음).
+- 썸네일 Lambda(신뢰 불가 HTML을 Chromium으로 실행)는 최소 권한으로 동작한다.
 
 ## 구성 요소
 
@@ -67,7 +73,17 @@ DynamoDB 단일 테이블(`SlideDecks`)에 덱·그룹·alias/public 예약을 �
   누적 조회수도 그대로 보존).
 - **다운로드**: 로그인 사용자가 카드/버전 메뉴에서 원본 `.html` 또는 PDF 다운로드. PDF는 업로드 시
   썸네일 Lambda가 사전 생성(`pdfs/{deckId}/v{n}.pdf`). 프라이빗 S3 → presigned URL(attachment, 300s)로만
-  제공. PDF 미준비면 옵션 비활성. 공개 페이지에는 다운로드 없음(보기 전용).
+  제공. PDF 미준비면 옵션 비활성(생성 완료 시 자동 활성화). 공개 페이지에는 다운로드 없음(보기 전용).
+- **PDF 품질** (v1.2.0): 화면과 픽셀 동일한 슬라이드 스크린샷 페이지 위에
+  ① 클릭 가능한 하이퍼링크 주석과 ② 보이지 않는 텍스트 레이어(한글 포함 선택·검색·복사
+  가능)를 얹는다. 화면에서 숨겨진 텍스트(clip/transparent 등)는 레이어에서 제외된다.
+
+## 갤러리 로딩 (v1.2.0)
+
+- 목록 API는 덱당 현재 버전 요약만 반환하고, 공유 덱 조회수는 BatchGetItem으로
+  일괄 조회한다 — 덱 수에 비례해 느려지던 첫 로딩 병목 제거.
+- SPA는 마지막 목록을 sessionStorage에 캐시(10분 TTL)해 로그인 직후 즉시 그리고
+  백그라운드로 재검증한다. 썸네일은 lazy 로드(만료 시 1회 자동 재발급).
 
 ## 조회 트래킹
 
@@ -168,8 +184,9 @@ cd viewer && npx tsc --noEmit      # 타입체크
 - S3는 완전 비공개(`BLOCK_ALL`) + OAC + TLS 강제, Cognito 셀프 가입 비활성, 모든 `/api`는 JWT 보호.
 - 업로드 HTML은 `sandbox="allow-scripts"`(same-origin 제외) iframe에서 실행 — 부모 오리진·토큰 접근 차단.
 - 인증 토큰은 sessionStorage(탭 세션 한정)에 보관.
-- 소규모/단일 운영자 사용을 전제로 설계됐다. 슬라이드는 CloudFront URL로 접근 가능하므로,
-  팀 공유·대규모 공개 서비스로 확장할 때는 `/slides/*` signed URL·오리진 격리 등을 추가 검토한다.
+- 소규모/단일 운영자 사용을 전제로 설계됐다. v1.1.0부터 덱 객체는 presigned URL
+  뒤로 이동해 URL 추측에 의한 비공개 덱 열람이 차단됐다. 버전 이력은
+  [CHANGELOG.md](CHANGELOG.md) 참조.
 
 ## 라이선스
 

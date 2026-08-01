@@ -9,6 +9,7 @@ import deck_model as dm
 class DeckRepo:
     def __init__(self, table_name: str, dynamodb_resource=None):
         res = dynamodb_resource or boto3.resource("dynamodb")
+        self._dynamodb = res
         self._table = res.Table(table_name)
 
     def put(self, item: dict) -> None:
@@ -281,3 +282,39 @@ class DeckRepo:
         raw = item.get("viewsByDay") or {}
         by_day = {k: int(v) for k, v in raw.items()}
         return {"total": int(item.get("viewCount", 0) or 0), "byDay": by_day}
+
+    def batch_get_views(self, tokens: list) -> dict:
+        """Read total view counts for public tokens in BatchGetItem chunks."""
+        unique_tokens = list(dict.fromkeys(tokens))
+        counts = {token: 0 for token in unique_tokens}
+        token_by_pk = {dm.public_pk(token): token for token in unique_tokens}
+        table_name = self._table.name
+
+        def collect(response: dict) -> None:
+            for item in response.get("Responses", {}).get(table_name, []):
+                token = token_by_pk.get(item.get("deckId"))
+                if token is not None:
+                    counts[token] = int(item.get("viewCount", 0) or 0)
+
+        for start in range(0, len(unique_tokens), 100):
+            chunk = unique_tokens[start:start + 100]
+            request = {
+                "Keys": [{"deckId": dm.public_pk(token)} for token in chunk],
+                "ProjectionExpression": "deckId, viewCount",
+            }
+            response = self._dynamodb.batch_get_item(
+                RequestItems={table_name: request},
+            )
+            collect(response)
+
+            unprocessed = response.get("UnprocessedKeys", {}).get(table_name)
+            if unprocessed and unprocessed.get("Keys"):
+                retry = self._dynamodb.batch_get_item(
+                    RequestItems={table_name: unprocessed},
+                )
+                collect(retry)
+                remaining = retry.get("UnprocessedKeys", {}).get(table_name)
+                if remaining and remaining.get("Keys"):
+                    raise RuntimeError("BatchGetItem left unprocessed view-count keys")
+
+        return counts

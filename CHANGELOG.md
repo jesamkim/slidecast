@@ -3,6 +3,36 @@
 All notable changes to Slidecast are documented here.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-08-01
+
+### Added
+- Downloaded PDFs now carry an invisible text layer on top of the
+  pixel-identical screenshot pages: text is selectable, searchable, and
+  copyable (Korean included via a CID font with ToUnicode mapping), while
+  clickable link annotations are preserved. Hidden content (clipped,
+  transparent, off-stage) is excluded from the layer, and wrapped
+  paragraphs keep per-line selection coordinates.
+- The gallery footer shows the running app version (injected at build
+  time from `viewer/package.json`).
+
+### Performance
+- Gallery first load no longer scales with deck count: the list API
+  returns per-deck summaries (single presigned thumbnail, `pdfReady`,
+  `versionCount`) and reads shared-deck view counts with one BatchGetItem.
+- The SPA paints instantly from a 10-minute sessionStorage cache
+  (default scope only) and revalidates in the background; card thumbnails
+  load lazily with an automatic one-shot re-mint when a presigned URL
+  expires.
+
+### Fixed
+- PDF download button now reflects generation state: disabled while the
+  renderer is still producing the PDF and enabled automatically via a
+  bounded-backoff poll when it completes.
+- Deck-list responses are guarded by a newest-ticket + on-screen-scope
+  commit check (issued stale-scope requests are refused outright), closing
+  races where a late response could show the wrong deck set — including
+  the archived view briefly exposing active decks.
+
 ## [1.1.0] - 2026-08-01
 
 ### Security

@@ -114,6 +114,32 @@ def _attach_thumb_urls(item: dict) -> None:
                 item["thumbUrl"] = v["thumbUrl"]
 
 
+def _deck_summary(item: dict, view_counts: dict) -> dict:
+    versions = item.get("versions", [])
+    current_version = item.get("currentVersion")
+    current = next((v for v in versions if v.get("n") == current_version), None)
+    summary = {
+        "deckId": item.get("deckId"),
+        "title": item.get("title"),
+        "tags": item.get("tags", []),
+        "group": item.get("group"),
+        "alias": item.get("alias"),
+        "status": item.get("status"),
+        "currentVersion": current_version,
+        "versionCount": len(versions),
+        "updatedAt": item.get("updatedAt"),
+        "publicToken": item.get("publicToken"),
+    }
+    thumbnail_key = current.get("thumbnailKey") if current else None
+    if thumbnail_key:
+        summary["thumbUrl"] = _presign_get(thumbnail_key)
+    summary["pdfReady"] = bool(current and current.get("pdfKey"))
+    token = item.get("publicToken")
+    if token in view_counts:
+        summary["viewCount"] = view_counts[token]
+    return summary
+
+
 def handler(event, context=None):
     method = _method(event)
     path = _path(event)
@@ -390,12 +416,13 @@ def handler(event, context=None):
         if group is not None:
             key = None if group == "__unassigned__" else group
             decks = [d for d in decks if d.get("group") == key]
-        for d in decks:
-            tok = d.get("publicToken")
-            if tok:
-                d["viewCount"] = repo.get_views(tok)["total"]
-            _attach_thumb_urls(d)
-        return _resp(200, {"decks": decks})
+        tokens = [d["publicToken"] for d in decks if d.get("publicToken")]
+        try:
+            view_counts = repo.batch_get_views(tokens)
+        except Exception:
+            view_counts = {}
+        summaries = [_deck_summary(d, view_counts) for d in decks]
+        return _resp(200, {"decks": summaries})
 
     if method == "GET" and _pid(event) and path.endswith("/" + _pid(event)):
         item = repo.get(_pid(event))

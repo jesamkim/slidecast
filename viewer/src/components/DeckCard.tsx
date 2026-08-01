@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Deck, Group } from "../types";
 import { formatDate } from "../format";
 
@@ -14,10 +14,12 @@ export function DeckCard({
   onSetAlias,
   onShare,
   onDownload,
+  onRefreshThumb,
 }: {
   deck: Deck;
   onPlay: () => void;
   onVersions: () => void;
+  onRefreshThumb?: () => Promise<string | null>;
   onDelete: () => void;
   onRestore?: () => void;
   archived?: boolean;
@@ -35,11 +37,26 @@ export function DeckCard({
   // Enter (onKeyDown) and click-away (onBlur) can both trigger a submit; this
   // ref guards against the Enter-then-blur double fire (unmount fires blur).
   const submittingAlias = useRef(false);
-  const cur = deck.versions.find((v) => v.n === deck.currentVersion);
+  const cur = deck.versions?.find((v) => v.n === deck.currentVersion);
+  const baseThumbUrl = deck.thumbUrl ?? cur?.thumbUrl;
+  // Presigned thumb URLs expire in ~15 min; a lazy image scrolled into view
+  // later (or a long-lived session cache) can 403. On error, ask the parent
+  // to re-mint once and swap the URL in place.
+  const [thumbnailUrl, setThumbnailUrl] = useState(baseThumbUrl);
+  const retriedThumb = useRef(false);
+  useEffect(() => {
+    setThumbnailUrl(baseThumbUrl);
+    retriedThumb.current = false;
+  }, [baseThumbUrl]);
   const alias = deck.alias ?? null;
   const group = deck.group ?? null;
   const publicToken = deck.publicToken ?? null;
   const curPdfKey = cur?.pdfKey ?? null;
+  // List summaries carry pdfReady; full deck objects carry versions.
+  // "versions absent" alone must not imply availability — a fresh upload
+  // whose PDF is still rendering would show a working-looking button that
+  // 409s on click.
+  const pdfAvailable = deck.pdfReady ?? curPdfKey !== null;
   const viewCount = deck.viewCount ?? 0;
   const showViewBadge = publicToken != null && deck.viewCount != null;
 
@@ -97,10 +114,19 @@ export function DeckCard({
           overflow: "hidden",
         }}
       >
-        {cur?.thumbUrl ? (
+        {thumbnailUrl ? (
           <img
-            src={cur.thumbUrl}
+            src={thumbnailUrl}
             alt={deck.title}
+            loading="lazy"
+            decoding="async"
+            onError={() => {
+              if (retriedThumb.current || !onRefreshThumb) return;
+              retriedThumb.current = true;
+              void onRefreshThumb().then((url) => {
+                if (url) setThumbnailUrl(url);
+              });
+            }}
             style={{
               width: "100%",
               height: "100%",
@@ -443,14 +469,14 @@ export function DeckCard({
               <button
                 className="btn-ghost"
                 onClick={() => void onDownload("pdf")}
-                disabled={!curPdfKey}
+                disabled={!pdfAvailable}
                 style={{
                   padding: "9px 14px",
                   fontSize: 13,
-                  opacity: curPdfKey ? 1 : 0.5,
-                  cursor: curPdfKey ? "pointer" : "not-allowed",
+                  opacity: pdfAvailable ? 1 : 0.5,
+                  cursor: pdfAvailable ? "pointer" : "not-allowed",
                 }}
-                title={curPdfKey ? "PDF 다운로드" : "PDF 생성 중"}
+                title={pdfAvailable ? "PDF 다운로드" : "PDF 생성 중"}
               >
                 PDF
               </button>

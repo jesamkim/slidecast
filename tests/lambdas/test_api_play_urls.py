@@ -88,20 +88,42 @@ def test_play_route_defaults_to_current_version_and_404s_unknown():
 
 
 @mock_aws
-def test_deck_list_and_detail_expose_presigned_thumbnails():
+def test_deck_list_is_summary_and_detail_keeps_full_presigned_versions(monkeypatch):
     res = boto3.resource("dynamodb", region_name="us-east-1")
     s3 = boto3.client("s3", region_name="us-east-1")
-    _setup(res, s3); _seed(res, s3)
+    _setup(res, s3)
+    repo = _seed(res, s3)
+    import deck_model as dm
+    item = dm.add_pending_version(repo.get("a"), 2, "t3")
+    item = dm.set_version_thumbnail(item, 2, dm.thumb_key("a", 2), 20, "t4")
+    repo.put(item)
+    assert repo.reserve_public("tok", "a", 2, "t4")
+    assert repo.update_deck_attrs("a", {"publicToken": "tok"}, "t5")
+    repo.increment_views("tok", "2026-08-01")
     h = _handler()
+
+    presigned = []
+    real_presign = h._presign_get
+    monkeypatch.setattr(h, "_presign_get", lambda key, expires=900: presigned.append(key) or f"signed:{key}")
     out = h.handler(_evt("GET", "/api/decks"))
     deck = json.loads(out["body"])["decks"][0]
-    assert "thumbnails/a/v1.png" in deck["thumbUrl"] and "Signature" in deck["thumbUrl"]
+    assert set(deck) == {
+        "deckId", "title", "tags", "group", "alias", "status",
+        "currentVersion", "versionCount", "thumbUrl", "viewCount",
+        "updatedAt", "publicToken", "pdfReady",
+    }
+    assert deck["versionCount"] == 2
+    assert deck["viewCount"] == 1
+    assert deck["thumbUrl"] == "signed:thumbnails/a/v2.png"
+    assert presigned == ["thumbnails/a/v2.png"]
 
+    monkeypatch.setattr(h, "_presign_get", real_presign)
     out = h.handler(_evt("GET", "/api/decks/a", pp={"id": "a"}))
-    v1 = json.loads(out["body"])["versions"][0]
-    assert "Signature" in v1["thumbUrl"]
+    detail = json.loads(out["body"])
+    assert len(detail["versions"]) == 2
+    assert all("Signature" in version["thumbUrl"] for version in detail["versions"])
     # legacy bare CloudFront path must be gone from the play surface
-    assert "url" not in v1
+    assert all("url" not in version for version in detail["versions"])
 
 
 @mock_aws

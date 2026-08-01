@@ -16,14 +16,17 @@ export interface Deck {
   tags: string[];
   status: "active" | "archived";
   currentVersion: number;
-  versions: Version[];
-  createdAt: string;
+  versions?: Version[];
+  versionCount?: number;
+  createdAt?: string;
   updatedAt: string;
   group: string | null;
   alias: string | null;
   publicToken: string | null;
   viewCount?: number;
   thumbUrl?: string;
+  // list summary only: whether the current version's PDF is generated
+  pdfReady?: boolean;
 }
 export interface ViewStats {
   total: number;
