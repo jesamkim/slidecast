@@ -108,7 +108,7 @@ export function App() {
       <div style={{ position: "relative", height: "100%" }}>
         <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24 }}>
           <div style={{ textAlign: "center", maxWidth: 520 }}>
-            <div className="h1 grad-text">Slidecast</div>
+            <div className="h1 grad-text grad-text-anim">Slidecast</div>
             <p style={{ color: "var(--text-dim)", marginTop: 16, fontSize: 18, letterSpacing: "-0.005em" }}>
               HTML 슬라이드 시네마
             </p>

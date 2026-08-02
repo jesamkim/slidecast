@@ -3,6 +3,13 @@
 All notable changes to Slidecast are documented here.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-08-02
+
+### Added
+- The Slidecast wordmark on the login screen now has a looping gradient
+  sweep animation (accent hues panning continuously across the text).
+  Disabled under `prefers-reduced-motion`.
+
 ## [1.2.0] - 2026-08-01
 
 ### Added

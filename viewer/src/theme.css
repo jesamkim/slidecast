@@ -160,6 +160,37 @@ button:active {
   color: transparent;
 }
 
+/* Looping gradient sweep for the login wordmark. The 3-stop gradient is wider
+   than the text (300%) and pans across it, so the hues drift continuously. */
+.grad-text-anim {
+  background-image: linear-gradient(
+    100deg,
+    var(--accent) 0%,
+    var(--accent-2) 30%,
+    var(--accent-3) 50%,
+    var(--accent-2) 70%,
+    var(--accent) 100%
+  );
+  background-size: 300% 100%;
+  animation: grad-sweep 6s linear infinite;
+}
+@keyframes grad-sweep {
+  from {
+    background-position: 0% 50%;
+  }
+  to {
+    /* One full tile width: with background-size 300%, position p% offsets
+       (image - element) * p = -2 * element * p / 100, so -150% = one image
+       width — a single seamless sweep per cycle. */
+    background-position: -150% 50%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .grad-text-anim {
+    animation: none;
+  }
+}
+
 /* Focus ring */
 :focus-visible {
   outline: 2px solid var(--accent);
