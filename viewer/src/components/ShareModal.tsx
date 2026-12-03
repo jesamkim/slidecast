@@ -5,8 +5,15 @@ import { ViewsChart } from "./ViewsChart";
 
 type Api = ReturnType<typeof createApi>;
 
+// Share links are minted against the public share origin when the deployment
+// has one (VITE_PUBLIC_SHARE_ORIGIN, set by scripts/deploy-viewer.sh from the
+// PublicShareDomain stack output). Without it, links use the current origin.
+const shareOrigin: string =
+  (import.meta.env.VITE_PUBLIC_SHARE_ORIGIN as string | undefined)?.replace(/\/+$/, "") ||
+  window.location.origin;
+
 function publicUrl(token: string): string {
-  return `${window.location.origin}/p/${token}`;
+  return `${shareOrigin}/p/${token}`;
 }
 
 export function ShareModal({

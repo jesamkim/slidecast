@@ -12,6 +12,9 @@ from aws_cdk import (
     aws_apigatewayv2_authorizers as authorizers,
     aws_cloudfront as cf,
     aws_cloudfront_origins as origins,
+    aws_ecr as ecr,
+    aws_s3_deployment as s3deploy,
+    aws_certificatemanager as acm,
 )
 from constructs import Construct
 
@@ -126,9 +129,24 @@ class SlidecastStack(Stack):
         # zip Lambda + layer. See lambdas/thumbnail/Dockerfile. deploy.sh
         # copies shared/deck_model.py and lambdas/api/ddb.py into the
         # build context so the Dockerfile can COPY them.
+        # Optional escape hatch for hosts without Docker: reuse an image that a
+        # previous deploy already published to the CDK assets ECR repository
+        # instead of rebuilding it. Set both variables to the repository name
+        # and the image tag shown in the Lambda console (Image URI). Leave
+        # them unset for the normal build-from-source path.
+        thumb_image_repo = os.environ.get("SLIDECAST_THUMB_IMAGE_REPO")
+        thumb_image_tag = os.environ.get("SLIDECAST_THUMB_IMAGE_TAG")
+        if thumb_image_repo and thumb_image_tag:
+            thumb_code = lambda_.DockerImageCode.from_ecr(
+                ecr.Repository.from_repository_name(self, "ThumbImageRepo", thumb_image_repo),
+                tag_or_digest=thumb_image_tag,
+            )
+        else:
+            thumb_code = lambda_.DockerImageCode.from_image_asset(thumb_asset_path)
+
         thumb_fn = lambda_.DockerImageFunction(
             self, "ThumbFn",
-            code=lambda_.DockerImageCode.from_image_asset(thumb_asset_path),
+            code=thumb_code,
             memory_size=3008,
             # 120s was exceeded by long decks: capture waits for entry
             # animations (~2s/slide), so a 28-slide deck needs ~2.5 min
@@ -274,12 +292,50 @@ class SlidecastStack(Stack):
             runtime=cf.FunctionRuntime.JS_2_0,
         )
 
+        # Optional SSO gate in front of the whole site (viewer and API).
+        #
+        # When SLIDECAST_SSO_GATE_DIR and SLIDECAST_SSO_KEY_GROUP_ID are set,
+        # every behavior requires CloudFront signed cookies issued by an
+        # external signer that authenticates the viewer first. Requests
+        # without a valid cookie get a 403, which CloudFront answers with
+        # /error/403.html from the gate directory; that page loads a small
+        # script from /js/ (served without the cookie requirement) that sends
+        # the browser to the signer and back. The gate directory must contain
+        # exactly `error/403.html` and `js/<handler>.js`; it is deployed into
+        # the assets bucket without pruning so uploaded decks are untouched.
+        #
+        # The key pair, key group and the signer-side secret are provisioned
+        # outside this stack (they hold private key material), so only the
+        # key group id is referenced here. Leave both variables unset for an
+        # open deployment that relies on Cognito alone.
+        gate_dir = os.environ.get("SLIDECAST_SSO_GATE_DIR")
+        gate_key_group_id = os.environ.get("SLIDECAST_SSO_KEY_GROUP_ID")
+        sso_gate = bool(gate_dir and gate_key_group_id)
+        trusted_key_groups = None
+        if sso_gate:
+            trusted_key_groups = [
+                cf.KeyGroup.from_key_group_id(self, "SsoGateKeyGroup", gate_key_group_id)
+            ]
+
+        # Optional custom domain. The ACM certificate must live in us-east-1
+        # and already cover the domain; the DNS record pointing the domain at
+        # the distribution is managed outside this stack. Keeping the alias
+        # here (instead of adding it in the console) means a redeploy cannot
+        # silently drop it.
+        custom_domain = os.environ.get("SLIDECAST_DOMAIN_NAME")
+        custom_cert_arn = os.environ.get("SLIDECAST_CERTIFICATE_ARN")
+        use_custom_domain = bool(custom_domain and custom_cert_arn)
+
         distribution = cf.Distribution(
             self, "Cdn",
             default_root_object="index.html",
+            domain_names=[custom_domain] if use_custom_domain else None,
+            certificate=acm.Certificate.from_certificate_arn(self, "SiteCert", custom_cert_arn)
+            if use_custom_domain else None,
             default_behavior=cf.BehaviorOptions(
                 origin=s3_origin,
                 viewer_protocol_policy=cf.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                trusted_key_groups=trusted_key_groups,
                 function_associations=[cf.FunctionAssociation(
                     function=spa_rewrite_fn,
                     event_type=cf.FunctionEventType.VIEWER_REQUEST,
@@ -292,9 +348,92 @@ class SlidecastStack(Stack):
                     allowed_methods=cf.AllowedMethods.ALLOW_ALL,
                     cache_policy=cf.CachePolicy.CACHING_DISABLED,
                     origin_request_policy=cf.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                    trusted_key_groups=trusted_key_groups,
                 ),
             },
+            # Distribution-wide 403 remap is acceptable here (unlike a 404
+            # remap, see SpaRewriteFn above): the API never emits 403 itself
+            # (JWT failures are 401), so a 403 always means "no signed cookie".
+            error_responses=[cf.ErrorResponse(
+                http_status=403,
+                response_http_status=403,
+                response_page_path="/error/403.html",
+                ttl=Duration.seconds(0),
+            )] if sso_gate else None,
         )
+
+        if sso_gate:
+            gate_js_dir = os.path.join(gate_dir, "js")
+            for script in sorted(os.listdir(gate_js_dir)):
+                # The redirect script must load before the viewer has a cookie.
+                distribution.add_behavior(
+                    f"/js/{script}", s3_origin,
+                    viewer_protocol_policy=cf.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    cache_policy=cf.CachePolicy.CACHING_OPTIMIZED,
+                )
+            s3deploy.BucketDeployment(
+                self, "SsoGateAssets",
+                sources=[s3deploy.Source.asset(gate_dir)],
+                destination_bucket=bucket,
+                prune=False,
+                distribution=distribution,
+                distribution_paths=["/error/*", "/js/*"],
+            )
+
+        # Public share viewer. With the SSO gate on, share links on the main
+        # domain require the gate's login, so shared decks get a second,
+        # deliberately unauthenticated distribution that exposes only the
+        # public surface: the /p/{token} viewer route, its bundle, the
+        # published snapshots under /public/, and the token lookup API.
+        # Everything else (gallery, login, private prefixes, the rest of the
+        # API) is refused at the edge before reaching any origin. Share links
+        # are minted against this domain by the viewer (VITE_PUBLIC_SHARE_ORIGIN,
+        # see scripts/deploy-viewer.sh); existing tokens keep working on both
+        # domains because the token space is shared.
+        public_share = sso_gate and os.environ.get("SLIDECAST_PUBLIC_SHARE_DIST", "1") != "0"
+        if public_share:
+            public_share_fn = cf.Function(
+                self, "PublicShareGateFn",
+                code=cf.FunctionCode.from_inline(
+                    "function handler(event) {\n"
+                    "  var req = event.request;\n"
+                    "  var uri = req.uri;\n"
+                    "  // Published snapshots and the viewer bundle are the only files served.\n"
+                    "  if (uri.startsWith('/public/') || uri.startsWith('/assets/')) { return req; }\n"
+                    "  if (uri === '/favicon.svg' || uri === '/favicon-32.png' || uri === '/apple-touch-icon.png') { return req; }\n"
+                    "  // The public viewer route is a client-side route of the SPA.\n"
+                    "  if (uri === '/p' || uri.startsWith('/p/')) { req.uri = '/index.html'; return req; }\n"
+                    "  // Gallery, login, private prefixes and anything else: refused at the edge.\n"
+                    "  return { statusCode: 403, statusDescription: 'Forbidden' };\n"
+                    "}"
+                ),
+                runtime=cf.FunctionRuntime.JS_2_0,
+            )
+            public_share_dist = cf.Distribution(
+                self, "PublicShareCdn",
+                comment="Slidecast public share viewer (unauthenticated by design)",
+                default_behavior=cf.BehaviorOptions(
+                    origin=origins.S3BucketOrigin.with_origin_access_control(
+                        bucket, origin_access_control=oac,
+                    ),
+                    viewer_protocol_policy=cf.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    function_associations=[cf.FunctionAssociation(
+                        function=public_share_fn,
+                        event_type=cf.FunctionEventType.VIEWER_REQUEST,
+                    )],
+                ),
+                additional_behaviors={
+                    "/api/public/*": cf.BehaviorOptions(
+                        origin=origins.HttpOrigin(api_domain),
+                        viewer_protocol_policy=cf.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                        allowed_methods=cf.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+                        cache_policy=cf.CachePolicy.CACHING_DISABLED,
+                        origin_request_policy=cf.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                    ),
+                },
+            )
+            CfnOutput(self, "PublicShareDomain", value=public_share_dist.distribution_domain_name)
+            CfnOutput(self, "PublicShareDistributionId", value=public_share_dist.distribution_id)
 
         CfnOutput(self, "DistributionDomain", value=distribution.distribution_domain_name)
         CfnOutput(self, "DistributionId", value=distribution.distribution_id)

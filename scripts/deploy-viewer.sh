@@ -7,7 +7,8 @@ set -euo pipefail
 # resulting dist/ to the S3 bucket root. The sync explicitly excludes
 # every user-data prefix (slides/, thumbnails/, web/, public/, pdfs/) so
 # --delete only touches the viewer's own static assets and can never wipe
-# uploaded decks, shared public links, or pre-generated PDFs.
+# uploaded decks, shared public links, pre-generated PDFs, or the optional
+# SSO gate files under error/ and js/ (see infra: SLIDECAST_SSO_GATE_DIR).
 
 # Uses the caller's AWS credentials (set AWS_PROFILE to target a profile,
 # or rely on the default chain). Region defaults to us-east-1.
@@ -31,6 +32,14 @@ CLIENT=$(read_out UserPoolClientId)
 COGNITO_DOMAIN=$(read_out CognitoDomain)
 DIST_DOMAIN=$(read_out DistributionDomain)
 DIST_ID=$(read_out DistributionId 2>/dev/null || true)
+# Optional public share viewer (present when the infra was deployed with the
+# SSO gate). Share links are minted against it; see infra for the rationale.
+PUBLIC_SHARE_DOMAIN=$(read_out PublicShareDomain 2>/dev/null || true)
+PUBLIC_SHARE_DIST_ID=$(read_out PublicShareDistributionId 2>/dev/null || true)
+PUBLIC_SHARE_ORIGIN=""
+if [[ -n "${PUBLIC_SHARE_DOMAIN:-}" ]]; then
+  PUBLIC_SHARE_ORIGIN="https://$PUBLIC_SHARE_DOMAIN"
+fi
 
 # The viewer calls the API on the same CloudFront origin (path /api/*),
 # so VITE_API_BASE is empty and api.ts uses relative URLs.
@@ -44,12 +53,14 @@ echo "  VITE_USER_POOL_ID=$POOL"
 echo "  VITE_CLIENT_ID=$CLIENT"
 echo "  VITE_COGNITO_DOMAIN=$COGNITO_DOMAIN"
 echo "  VITE_API_BASE=$API_BASE"
+echo "  VITE_PUBLIC_SHARE_ORIGIN=${PUBLIC_SHARE_ORIGIN:-<none, links use current origin>}"
 
 VITE_REGION=us-east-1 \
 VITE_USER_POOL_ID="$POOL" \
 VITE_CLIENT_ID="$CLIENT" \
 VITE_COGNITO_DOMAIN="$COGNITO_DOMAIN" \
 VITE_API_BASE="$API_BASE" \
+VITE_PUBLIC_SHARE_ORIGIN="$PUBLIC_SHARE_ORIGIN" \
 npm run build
 
 if [[ ! -f dist/index.html ]]; then
@@ -64,7 +75,9 @@ aws s3 sync dist/ "s3://$BUCKET/" \
   --exclude "thumbnails/*" \
   --exclude "web/*" \
   --exclude "public/*" \
-  --exclude "pdfs/*"
+  --exclude "pdfs/*" \
+  --exclude "error/*" \
+  --exclude "js/*"
 
 # Best-effort CloudFront invalidation so a redeploy is immediately visible.
 if [[ -n "${DIST_ID:-}" ]]; then
@@ -74,6 +87,12 @@ if [[ -n "${DIST_ID:-}" ]]; then
     --paths "/*" >/dev/null || echo "warn: invalidation failed (non-fatal)"
 else
   echo "note: DistributionId output not found; skipping invalidation. CloudFront default TTL applies."
+fi
+if [[ -n "${PUBLIC_SHARE_DIST_ID:-}" ]]; then
+  echo "Invalidating public share distribution $PUBLIC_SHARE_DIST_ID (/*)"
+  aws cloudfront create-invalidation \
+    --distribution-id "$PUBLIC_SHARE_DIST_ID" \
+    --paths "/*" >/dev/null || echo "warn: public share invalidation failed (non-fatal)"
 fi
 
 # Ensure the CloudFront domain is a registered Cognito callback/logout URL.
@@ -90,14 +109,17 @@ existing=$(aws cognito-idp describe-user-pool-client \
   --user-pool-id "$POOL" --client-id "$CLIENT" \
   --query "UserPoolClient.[CallbackURLs, LogoutURLs]" --output json)
 
-# Build newline-separated union lists (existing ∪ CloudFront URL), deduped.
-mapfile -t CALLBACKS < <(python3 -c "
+# Build the union lists (existing ∪ CloudFront URL), deduped. Plain arrays via
+# a while-read loop so the script also runs on macOS's stock bash 3.2 (no mapfile).
+CALLBACKS=()
+while IFS= read -r line; do [[ -n "$line" ]] && CALLBACKS+=("$line"); done < <(python3 -c "
 import json,sys
 cb,lo = json.loads('''$existing''')
 u = list(dict.fromkeys((cb or []) + ['$CF_URL']))
 print('\n'.join(u))
 ")
-mapfile -t LOGOUTS < <(python3 -c "
+LOGOUTS=()
+while IFS= read -r line; do [[ -n "$line" ]] && LOGOUTS+=("$line"); done < <(python3 -c "
 import json,sys
 cb,lo = json.loads('''$existing''')
 u = list(dict.fromkeys((lo or []) + ['$CF_URL']))

@@ -171,6 +171,51 @@ python3 skill/slidecast-append/slidecast_append.py --unshare <deckId>
 python3 skill/slidecast-append/slidecast_append.py --views <deckId>
 ```
 
+
+### 선택 옵션: 서명 쿠키 게이트(SSO)와 Docker 없는 재배포
+
+인프라 스택은 두 가지 환경변수 옵션을 지원합니다. 둘 다 비워 두면 기존과 동일하게 동작합니다.
+
+**서명 쿠키 게이트.** 조직 SSO 앞단(외부 서명 서비스가 CloudFront 서명 쿠키를 발급하는 구성)
+뒤에 사이트 전체를 두려면, 서명 키 자료는 스택 밖에서 준비하고 스택에는 키 그룹 ID와
+리다이렉트 페이지·스크립트가 든 디렉터리만 알려 줍니다.
+
+```bash
+export SLIDECAST_SSO_GATE_DIR=/path/to/gate-assets   # error/403.html 과 js/<handler>.js 만 포함
+export SLIDECAST_SSO_KEY_GROUP_ID=<cloudfront-key-group-id>
+```
+
+- 기본 동작과 `/api/*` 모두 해당 키 그룹의 서명 쿠키를 요구합니다. 쿠키가 없으면 403이 되고
+  CloudFront가 `/error/403.html`을 돌려주며, 그 페이지가 `/js/` 아래 스크립트(쿠키 없이 제공)로
+  서명 서비스에 다녀옵니다.
+- 게이트 디렉터리는 자산 버킷에 prune 없이 배포되므로 업로드된 덱은 건드리지 않습니다.
+  `scripts/deploy-viewer.sh`의 `--delete`도 `error/`, `js/`를 제외합니다.
+- 공개 공유 경로(`/p/{token}`)도 게이트 뒤로 들어갑니다. 게이트 사용자만 열 수 있습니다.
+
+**공개 공유 뷰어(게이트와 함께 생성).** 게이트를 켜면 메인 도메인의 공유 링크도 SSO 뒤로
+들어가므로, 공유 전용 두 번째 배포가 함께 만들어집니다. 이 배포는 `/p/{token}` 뷰어, 번들,
+`/public/` 스냅샷, `/api/public/*` 조회만 통과시키고 나머지는 엣지에서 403 으로 거절합니다.
+스택 출력 `PublicShareDomain` 을 `scripts/deploy-viewer.sh` 가 읽어 `VITE_PUBLIC_SHARE_ORIGIN`
+으로 뷰어에 주입하고, 공유 창의 링크는 이 도메인으로 만들어집니다. 토큰 공간이 같아 기존
+링크는 두 도메인 어디서든 그대로 동작합니다. 끄려면 `SLIDECAST_PUBLIC_SHARE_DIST=0`.
+
+**커스텀 도메인.** 별칭을 콘솔에서 붙이면 다음 `cdk deploy`가 되돌립니다. 스택이 관리하도록
+환경변수로 넘기세요. 인증서는 us-east-1 ACM에 미리 발급하고, DNS 레코드는 별도로 관리합니다.
+
+```bash
+export SLIDECAST_DOMAIN_NAME=slides.example.com
+export SLIDECAST_CERTIFICATE_ARN=arn:aws:acm:us-east-1:<account>:certificate/<id>
+```
+
+**Docker 없는 재배포.** 썸네일 Lambda는 컨테이너 이미지라 평소엔 Docker가 필요합니다. 인프라만
+바꿀 때는 이미 게시된 이미지를 그대로 참조할 수 있습니다. 값은 Lambda 콘솔의 Image URI에서
+저장소 이름과 태그를 읽습니다.
+
+```bash
+export SLIDECAST_THUMB_IMAGE_REPO=cdk-hnb659fds-container-assets-<account>-us-east-1
+export SLIDECAST_THUMB_IMAGE_TAG=<image-tag>
+```
+
 ## 테스트
 
 ```bash
