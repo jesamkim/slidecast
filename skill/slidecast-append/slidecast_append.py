@@ -221,10 +221,11 @@ def append(html_path, table=DEFAULT_TABLE, bucket=None, dynamodb=None, s3=None,
         item["currentVersion"] = prior_current
 
     if group is not None:
-        gid = slugify(group)
-        if repo.get(dm.group_pk(gid)) is None:
-            repo.put(dm.new_group_item(gid, group, now_iso()))
-        item = dm.set_group(item, gid, now_iso())
+        # --group takes a group NAME (existing or new) or an existing group id.
+        found = repo.find_group_by_name(group) or repo.get(dm.group_pk(group.strip()))
+        if found is None:
+            found = repo.create_group(group, now_iso()) or repo.find_group_by_name(group)
+        item = dm.set_group(item, found["groupId"], now_iso())
 
     if aslug is not None:
         if prior_alias and prior_alias != aslug:
@@ -271,11 +272,12 @@ def append(html_path, table=DEFAULT_TABLE, bucket=None, dynamodb=None, s3=None,
 
 def new_group(name, table=DEFAULT_TABLE, dynamodb=None):
     repo = DeckRepo(table, dynamodb or boto3.resource("dynamodb"))
-    gid = slugify(name)
-    if repo.get(dm.group_pk(gid)) is not None:
-        raise SystemExit(f"group already exists: {gid}")
-    repo.put(dm.new_group_item(gid, name, now_iso()))
-    return gid
+    if not name.strip():
+        raise SystemExit("empty group name")
+    group = repo.create_group(name, now_iso())
+    if group is None:
+        raise SystemExit(f"group already exists: {name.strip()}")
+    return group["groupId"]
 
 
 def del_group(group_id, table=DEFAULT_TABLE, dynamodb=None):

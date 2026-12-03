@@ -17,6 +17,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   native bridge (appended at the end of the document).
 
 ### Fixed
+- Creating a group with a non-Latin name (e.g. Korean) failed: group ids
+  came from the filename slugifier, so every such name became `deck` and
+  collided (409). Groups are now unique by name; ids stay readable ASCII
+  slugs when free and get a random suffix otherwise. Applies to the web
+  API and the upload skill's `--group` / `--new-group`.
 - The upload skill registers the version as pending before uploading the
   HTML, as the web API does; previously the thumbnail Lambda could run
   first, drop the thumbnail and skip the PDF. An existing deck keeps its

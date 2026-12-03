@@ -1,3 +1,5 @@
+import re
+import secrets
 from typing import Optional
 import boto3
 from boto3.dynamodb.conditions import Key, Attr
@@ -188,6 +190,33 @@ class DeckRepo:
                 break
             kwargs["ExclusiveStartKey"] = lek
         return items
+
+    def find_group_by_name(self, name: str) -> Optional[dict]:
+        """Group whose display name matches `name` (trimmed, case-insensitive)."""
+        key = name.strip().casefold()
+        return next((g for g in self.list_groups()
+                     if str(g.get("name", "")).strip().casefold() == key), None)
+
+    def create_group(self, name: str, now_iso: str) -> Optional[dict]:
+        """Create a group named `name`; None if a group with that name exists.
+
+        Uniqueness is by display name. The id is a readable ASCII slug of
+        the name when it is free ("Marketing Team" -> "marketing-team"), and
+        otherwise (non-Latin names such as Korean, which slug to nothing, or
+        a slug already taken) the slug or "group" plus a random suffix. The
+        put is conditional, so concurrent creates never overwrite a group.
+        """
+        name = name.strip()
+        if self.find_group_by_name(name) is not None:
+            return None
+        base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40].strip("-")
+        candidates = ([base] if base else []) + [
+            f"{base or 'group'}-{secrets.token_hex(3)}" for _ in range(5)]
+        for gid in candidates:
+            item = dm.new_group_item(gid, name, now_iso)
+            if self.create_deck(item):
+                return item
+        raise RuntimeError(f"could not allocate a group id for {name!r}")
 
     def reserve_alias(self, alias: str, deck_id: str, now_iso: str) -> bool:
         """Atomic uniqueness gate: conditional PutItem of the ALIAS#{alias}

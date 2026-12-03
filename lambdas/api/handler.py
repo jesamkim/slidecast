@@ -161,12 +161,13 @@ def handler(event, context=None):
         return _resp(200, {"groups": repo.list_groups()})
 
     if method == "POST" and path == "/api/groups":
-        name = _body(event)["name"]
-        gid = slugify(name)
-        if repo.get(dm.group_pk(gid)) is not None:
+        name = str(_body(event).get("name") or "").strip()
+        if not name:
+            return _resp(400, {"error": "name required"})
+        group = repo.create_group(name, now_iso())
+        if group is None:
             return _resp(409, {"error": "group exists"})
-        repo.put(dm.new_group_item(gid, name, now_iso()))
-        return _resp(200, {"groupId": gid, "name": name})
+        return _resp(200, {"groupId": group["groupId"], "name": group["name"]})
 
     if method == "DELETE" and "/api/groups/" in path:
         gid = (event.get("pathParameters") or {}).get("groupId") or path.rsplit("/", 1)[-1]

@@ -150,3 +150,24 @@ def test_local_capture_failure_is_a_warning_not_an_error(capsys):
     assert (deck_id, n) == ("nocap", 1)
     assert "local thumbnail failed" in capsys.readouterr().err
     assert repo.get("nocap")["currentVersion"] == 1
+
+
+@mock_aws
+def test_new_group_and_group_flag_accept_korean_names():
+    import slidecast_append as sa
+    res = boto3.resource("dynamodb", region_name="us-east-1")
+    s3 = boto3.client("s3", region_name="us-east-1")
+    _mk(res, s3)
+    repo = DeckRepo(TABLE, res)
+    g1 = sa.new_group("대학원", TABLE, dynamodb=res)
+    g2 = sa.new_group("회의록", TABLE, dynamodb=res)
+    assert g1 != g2 and g1.startswith("group-")
+    # --group by name reuses the existing group instead of creating "deck".
+    sa.append(_write("grad.html", b"<html>x</html>"), TABLE, BUCKET, dynamodb=res, s3=s3,
+              capture=lambda h: b"\x89PNG", group="대학원")
+    assert repo.get("grad")["group"] == g1
+    # a new name through --group creates its own group
+    sa.append(_write("edu.html", b"<html>y</html>"), TABLE, BUCKET, dynamodb=res, s3=s3,
+              capture=lambda h: b"\x89PNG", group="교육 자료")
+    edu = repo.get("edu")["group"]
+    assert edu not in (g1, g2) and repo.find_group_by_name("교육 자료")["groupId"] == edu
