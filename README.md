@@ -145,8 +145,13 @@ AWS 자격증명으로 S3+DynamoDB에 직접 쓴다 — 본인 개발 워크플�
 `skill/slidecast-append/`를 스킬로 인식해 자연어로 호출할 수 있으며, 아래처럼 직접 실행할
 수도 있다.
 
+3d-slide 스킬로 만든 덱(three.js/WebGL 단일 HTML)도 같은 방법으로 올린다. 이 덱은 로컬에서
+썸네일을 찍지 않고, 썸네일 Lambda가 런타임의 캡처 모드로 표지와 beat별 PDF를 만든다. 뷰어 하단의
+이전/다음 버튼은 3d-slide 런타임에 내장된 브리지로 동작하며, 브리지가 없는 예전 빌드에는 업로드할 때
+브리지를 덧붙인다. 웹 UI로 예전 빌드를 올리면 브리지가 붙지 않으므로, 현재 3d-slide로 다시 빌드해서 올린다.
+
 ```bash
-export AWS_PROFILE=<your-profile> AWS_REGION=us-east-1
+export AWS_PROFILE=<your-profile> AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
 export BUCKET_NAME=<cdk-outputs의 BucketName>
 python3 -m playwright install chromium   # 최초 1회 (로컬 썸네일 캡처용)
 

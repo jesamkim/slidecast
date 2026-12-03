@@ -3,6 +3,29 @@
 All notable changes to Slidecast are documented here.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Decks built by the 3d-slide skill (three.js/WebGL) now register and play
+  like html-slide decks. The thumbnail Lambda detects them, renders with
+  SwiftShader through the runtime's `?capture` + `Deck.seek` API, and
+  writes the cover (first scene, fully built) and a PDF with one page per
+  beat (one per scene past 40 beats, at most 60 pages), keeping the text
+  layer and link annotations. Network access is refused while rendering.
+- The upload skill and `scripts/patch-decks-nav.py` add the viewer's
+  postMessage nav bridge to 3d-slide builds that predate the runtime's
+  native bridge (appended at the end of the document).
+
+### Fixed
+- The upload skill registers the version as pending before uploading the
+  HTML, as the web API does; previously the thumbnail Lambda could run
+  first, drop the thumbnail and skip the PDF. An existing deck keeps its
+  current version until the new HTML is stored, and a local thumbnail
+  failure is now a warning.
+- PDF link capture no longer fails on SVG `<a>` elements.
+- `lambdas/thumbnail/Dockerfile` installs `reportlab` (the PDF text layer
+  needs it; the published image already had it).
+
 ## [1.2.1] - 2026-08-02
 
 ### Added

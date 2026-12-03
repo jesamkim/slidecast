@@ -24,6 +24,13 @@ DEFAULT_TABLE = "SlideDecks"
 # or other tools), inject this keyboard-event shim at upload time so every
 # uploaded deck supports the overlay. Idempotent via MARKER; only applied
 # to decks that carry the html-slide engine signature.
+#
+# 3d-slide decks get a second shim (NAV_SHIM_3D) that drives window.Deck
+# directly and reports position as the global beat step. 3d-slide runtimes
+# built after the bridge landed in stage.js already embed it (and so contain
+# "slidecast-nav"); NAV_SHIM_3D covers older builds. A 3d-slide build is
+# recognised by NAV_3D_SIGNATURES, and the shim is appended as a <script>
+# at the very end of the document.
 NAV_MARKER = "/* slidecast-nav bridge */"
 NAV_ENGINE_SIGNATURE = "fit(); show(cur);"
 NAV_SHIM = r"""/* slidecast-nav bridge */
@@ -46,11 +53,75 @@ NAV_SHIM = r"""/* slidecast-nav bridge */
 })();
 """
 
+NAV_MARKER_3D = "/* slidecast-nav bridge (3d-slide) */"
+NAV_3D_SIGNATURES = ("Deck.scene(", "__deckReady")
+NAV_SHIM_3D = r"""/* slidecast-nav bridge (3d-slide) */
+// When the deck plays inside a Slidecast iframe (sandboxed, opaque origin), the parent's nav overlay
+// sends {type:'slidecast-nav', action:'ping'|'next'|'prev'} and expects {type:'slidecast-state', cur, total}
+// back. Position is the global beat step (1-based) across the whole deck. No-op when not framed.
+(function () {
+  if (window.parent === window) return;
+  if (window.__slidecastNav3d) return; window.__slidecastNav3d = true; // one bridge per deck (native + injected shim)
+  function count(d) { return (d && d.beats && d.beats.length) || 1; }
+  function pos() {
+    var D = window.Deck; if (!D || !D.scenes || !D.scenes.length) return null;
+    var sc = D.scenes, m, si, bi = 0, total = 0, before = 0, cur = 1, i, k;
+    // runtime state when the build exposes Deck.beat; older builds: parse #scene-beat from the hash
+    if (typeof D.beat === 'number') { si = D.index | 0; bi = D.beat; }
+    else { m = /^#(\d+)(?:-(\d+))?/.exec(location.hash || ''); si = m ? +m[1] - 1 : (D.index | 0); if (m && m[2]) bi = +m[2] - 1; }
+    si = Math.max(0, Math.min(sc.length - 1, si));
+    for (i = 0; i < sc.length; i++) {
+      k = count(sc[i]);
+      if (i < si) before += k; else if (i === si) cur = before + Math.max(0, Math.min(k - 1, bi)) + 1;
+      total += k;
+    }
+    return { cur: cur, total: total };
+  }
+  function bc() {
+    try { var p = pos(); if (p) window.parent.postMessage({ type: 'slidecast-state', cur: p.cur, total: p.total }, '*'); } catch (e) {}
+  }
+  window.addEventListener('message', function (e) {
+    var d = e.data; if (e.source !== window.parent || !d || d.type !== 'slidecast-nav') return;
+    if (d.action === 'ping') bc();
+    else if ((d.action === 'next' || d.action === 'prev') && window.__deckReady && window.Deck) {
+      try { window.Deck.setAuto(false); if (d.action === 'next') window.Deck.next(); else window.Deck.prev(); } catch (er) {}
+      setTimeout(bc, 0);
+    }
+  });
+  // every move goes through history.replaceState (no hashchange), so broadcast after it
+  try {
+    var H = window.history, rs = H.replaceState;
+    H.replaceState = function () { var r = rs.apply(H, arguments); setTimeout(bc, 0); return r; };
+  } catch (e) {}
+  window.addEventListener('hashchange', bc);
+  // the loading bar can outlast the parent's ping window: announce once when the deck is ready
+  var tries = 0, iv = setInterval(function () {
+    if (window.__deckReady) { clearInterval(iv); bc(); } else if (++tries > 480) clearInterval(iv);
+  }, 250);
+})();
+"""
+
+
+def is_3d_slide_deck(body: str) -> bool:
+    return all(sig in body for sig in NAV_3D_SIGNATURES)
+
+
+def append_script_at_end(body: str, js: str) -> str:
+    """Append <script>js</script> at the very end of the document.
+
+    Not "before the last </body>": when the real </body> is omitted, the
+    last match can sit inside a JS string (stage.js writes '<body ...>'
+    markup into its notes popup), and splicing there would break the
+    deck's script. After </html> the parser still places the element in
+    <body> and runs it."""
+    return body + "<script>" + js + "</script>\n"
+
 
 def ensure_nav_bridge(html: bytes) -> bytes:
     """Return html with the slidecast-nav bridge injected if it's an
-    html-slide engine deck that lacks one. No-op (returns input) for decks
-    already carrying a bridge, non-engine decks, or non-UTF-8 bytes."""
+    html-slide engine deck or a 3d-slide deck that lacks one. No-op (returns
+    input) for decks already carrying a bridge, other decks, or non-UTF-8
+    bytes."""
     try:
         body = html.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
@@ -59,10 +130,17 @@ def ensure_nav_bridge(html: bytes) -> bytes:
     # native bridge that newer html-slide engines embed reference the
     # "slidecast-nav" message type, so its mere presence means a bridge is
     # wired. Injecting a second one would double-broadcast state and
-    # double-advance on next/prev. Also skip decks that lack the html-slide
-    # engine signature (nothing to hook).
-    if "slidecast-nav" in body or NAV_ENGINE_SIGNATURE not in body:
+    # double-advance on next/prev. Decks that are neither html-slide (engine
+    # signature) nor 3d-slide (NAV_3D_SIGNATURES) are left alone.
+    if "slidecast-nav" in body:
         return html
+    if NAV_ENGINE_SIGNATURE not in body:
+        if not is_3d_slide_deck(body):
+            return html
+        patched = append_script_at_end(body, NAV_SHIM_3D)
+        if patched == body or NAV_MARKER_3D not in patched:
+            return html
+        return patched.encode("utf-8")
     patched = body.replace(
         NAV_ENGINE_SIGNATURE, NAV_SHIM + "      " + NAV_ENGINE_SIGNATURE, 1
     )
@@ -126,23 +204,21 @@ def append(html_path, table=DEFAULT_TABLE, bucket=None, dynamodb=None, s3=None,
     html = open(html_path, "rb").read()
     html = ensure_nav_bridge(html)
 
-    # Deck HTML uses no-cache (not immutable): a re-share, retrofit, or
-    # re-upload must be picked up without waiting on a stale browser copy.
-    # The thumbnail PNG below stays immutable (its bytes never change).
-    s3.put_object(Bucket=bucket, Key=dm.slide_key(deck_id, n), Body=html,
-                  ContentType="text/html",
-                  CacheControl="no-cache")
-    png = capture(html)
-    tkey = dm.thumb_key(deck_id, n)
-    s3.put_object(Bucket=bucket, Key=tkey, Body=png, ContentType="image/png",
-                  CacheControl="public, max-age=31536000, immutable")
-
-    item = repo.get(deck_id)
-    if item is None:
-        item = dm.new_deck_item(deck_id, title or deck_id, tags or [], now_iso())
-    # Use upsert_version with the pre-resolved n so post-rollback appends
-    # land at max+1 rather than overwriting an existing immutable version.
-    item = dm.upsert_version(item, n, tkey, len(html), now_iso())
+    # Register the version as pending in DynamoDB BEFORE the HTML upload,
+    # the same order the web API uses. The S3 put fires the thumbnail
+    # Lambda, which needs version n to exist: if it ran first,
+    # update_version_fields would fail, it would delete the thumbnail and
+    # skip the PDF for good.
+    existing_item = repo.get(deck_id)
+    item = existing_item or dm.new_deck_item(
+        deck_id, title or deck_id, tags or [], now_iso())
+    item = dm.add_pending_version(item, n, now_iso())
+    # An existing deck keeps playing its current version until the new HTML
+    # is actually stored: if the upload below fails, currentVersion must not
+    # point at a version with no object behind it.
+    prior_current = existing_item.get("currentVersion") if existing_item else None
+    if prior_current is not None:
+        item["currentVersion"] = prior_current
 
     if group is not None:
         gid = slugify(group)
@@ -156,6 +232,40 @@ def append(html_path, table=DEFAULT_TABLE, bucket=None, dynamodb=None, s3=None,
         item = dm.set_alias(item, aslug, now_iso())
 
     repo.put(item)
+
+    # Deck HTML uses no-cache (not immutable): a re-share, retrofit, or
+    # re-upload must be picked up without waiting on a stale browser copy.
+    # The thumbnail PNG below stays immutable (its bytes never change).
+    s3.put_object(Bucket=bucket, Key=dm.slide_key(deck_id, n), Body=html,
+                  ContentType="text/html",
+                  CacheControl="no-cache")
+    if prior_current is not None and not repo.update_deck_attrs(
+            deck_id, {"currentVersion": n}, now_iso()):
+        print(f"warning: could not switch {deck_id} to v{n}", file=sys.stderr)
+
+    # 3d-slide decks: no local capture. _capture_local has no GL flags and
+    # waits 1.2 s, so it would store the loading screen; the thumbnail
+    # Lambda renders these decks itself and fills the version fields.
+    try:
+        is_3d = is_3d_slide_deck(html.decode("utf-8", errors="strict"))
+    except UnicodeDecodeError:
+        is_3d = False
+    if not is_3d:
+        # The version is already published; a local thumbnail failure must
+        # not make the CLI report failure (a retry would mint a new version).
+        # The thumbnail Lambda renders one from the same S3 event anyway.
+        try:
+            png = capture(html)
+            tkey = dm.thumb_key(deck_id, n)
+            s3.put_object(Bucket=bucket, Key=tkey, Body=png, ContentType="image/png",
+                          CacheControl="public, max-age=31536000, immutable")
+            if not repo.update_version_fields(
+                    deck_id, n, {"thumbnailKey": tkey, "sizeBytes": len(html)}, now_iso()):
+                print(f"warning: could not record thumbnail for {deck_id} v{n}",
+                      file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"warning: local thumbnail failed for {deck_id} v{n}: {e!r}",
+                  file=sys.stderr)
     return deck_id, n
 
 

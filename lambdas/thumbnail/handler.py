@@ -1,5 +1,6 @@
 import os
 import re
+import time
 from datetime import datetime, timezone
 
 import boto3
@@ -21,6 +22,231 @@ def parse_key(key: str):
     return m.group("deck"), int(m.group("n"))
 
 
+# ---------------------------------------------------------------- 3d-slide decks
+# Decks built by the 3d-slide skill are a three.js/WebGL film, not a stack of
+# .slide sections: there is no #stage/.slide structure to toggle, the first
+# seconds show a loading bar while every scene's shaders compile, and the
+# picture lives in a WebGL canvas. The runtime ships a deterministic capture
+# API instead: load with `?capture`, wait for `window.__deckReady`, then
+# `Deck.seek(scene, beat, secondsIntoBeat)` renders that exact frame
+# synchronously. These decks need a software GL (SwiftShader); --disable-gpu
+# is kept for html-slide decks, whose path is unchanged.
+_3D_SIGNATURES = (b"Deck.scene(", b"__deckReady", b"seekTransition")
+_HTML_SLIDE_SIGNATURE = b"fit(); show(cur);"
+# A PDF page per beat (end state) reads like a handout of the talk. Past this
+# many beats we fall back to one page per scene (end of its last beat), and
+# never render more than _3D_MAX_PAGES pages, so a long keynote still fits
+# the Lambda timeout and memory.
+_3D_MAX_BEAT_PAGES = 40
+_3D_MAX_PAGES = 60
+# Wall-clock budgets. The Lambda has 300 s for PNG + PDF; once the PDF budget
+# is spent the document ends early (pages so far are kept) instead of the
+# whole artifact being lost to a timeout.
+_3D_READY_TIMEOUT_MS = 45000
+_3D_PDF_BUDGET_S = 150
+# Seconds kept free before the invocation deadline for PDF assembly, the S3
+# put and the metadata update. The deadline comes from the Lambda context.
+_3D_ASSEMBLY_RESERVE_S = 40
+_deadline = None  # time.monotonic() value, set per invocation by handler()
+
+
+class Render3DError(RuntimeError):
+    """A 3d-slide deck could not be rendered. Raised instead of falling back
+    to the generic path for the PDF, which would only capture the runtime's
+    'needs WebGL' notice or its loading screen."""
+
+
+def _time_left() -> float:
+    return float("inf") if _deadline is None else _deadline - time.monotonic()
+_BASE_ARGS = ["--no-sandbox", "--single-process", "--disk-cache-size=1", "--media-cache-size=1"]
+_GL_ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+
+
+def is_3d_deck(html_bytes: bytes) -> bool:
+    # The html-slide engine wins: a 2D deck that merely quotes these runtime
+    # names in its text must keep its own (unchanged) capture path.
+    if _HTML_SLIDE_SIGNATURE in html_bytes:
+        return False
+    return all(sig in html_bytes for sig in _3D_SIGNATURES)
+
+
+def _launch_kwargs(gl: bool) -> dict:
+    args = list(_BASE_ARGS) + (list(_GL_ARGS) if gl else ["--disable-gpu"])
+    kw = {"args": args}
+    exe = os.environ.get("CHROMIUM_PATH")
+    if exe:
+        kw["executable_path"] = exe
+    return kw
+
+
+def _write_temp_html(html_bytes: bytes) -> str:
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
+        f.write(html_bytes)
+        return f.name
+
+
+def _open_3d(p, html_path: str):
+    """Launch Chromium with software GL and open the deck in capture mode.
+
+    Returns (browser, page, beats) where beats[i] lists scene i's beat durations.
+    Raises if the runtime never reports ready (e.g. WebGL unavailable)."""
+    browser = p.chromium.launch(headless=True, **_launch_kwargs(gl=True))
+    try:
+        page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+        # 3d-slide builds are fully inlined (the builder refuses network URLs),
+        # so the renderer never needs the network: refuse it, which also keeps
+        # untrusted deck JS from reaching anything from inside the Lambda.
+        page.route("**/*", lambda route: route.continue_()
+                   if route.request.url.startswith(("file:", "data:", "blob:"))
+                   else route.abort())
+        page.goto(f"file://{html_path}?capture", wait_until="load", timeout=30000)
+        page.wait_for_function("() => window.__deckReady === true", timeout=_3D_READY_TIMEOUT_MS)
+        try:
+            page.evaluate("() => document.fonts && document.fonts.ready")
+        except Exception:
+            pass
+        # When WebGL is unavailable the runtime shows a .d-nogl notice and has
+        # no canvas, yet capture mode still reports ready: treat that as a
+        # failed render rather than storing the notice as the deck.
+        if not page.evaluate(
+                "() => !document.querySelector('.d-nogl') && !!document.querySelector('#deck canvas')"):
+            raise RuntimeError("3d deck has no WebGL canvas")
+        beats = page.evaluate(
+            "() => Deck.scenes.map(s => (s.beats || []).map(b => +b.dur || 0))")
+        if not beats or not any(beats):
+            raise RuntimeError("3d deck reports no scenes/beats")
+        return browser, page, beats
+    except Exception:
+        browser.close()
+        raise
+
+
+def _seek_3d(page, scene: int, beat: int, sec: float) -> None:
+    page.evaluate("([i, b, t]) => Deck.seek(i, b, t)", [scene, beat, sec])
+    # seek renders synchronously; give the compositor a moment to present the
+    # GL frame and the DOM text it just positioned (capture.mjs uses 80 ms).
+    page.wait_for_timeout(120)
+
+
+def _capture_3d_png(html_bytes: bytes) -> bytes:
+    """Cover image: the first scene at the end of its last beat (fully built)."""
+    from playwright.sync_api import sync_playwright
+    html_path = _write_temp_html(html_bytes)
+    try:
+        with sync_playwright() as p:
+            browser, page, beats = _open_3d(p, html_path)
+            try:
+                last = max(len(beats[0]) - 1, 0)
+                _seek_3d(page, 0, last, beats[0][last] if beats[0] else 0)
+                return page.screenshot(type="png")
+            finally:
+                browser.close()
+    finally:
+        try:
+            os.unlink(html_path)
+        except OSError:
+            pass
+
+
+def _3d_pdf_plan(beats: list) -> list:
+    """(scene, beat, sec) frames for the PDF: every beat's end state, or each
+    scene's final frame when the deck has more than _3D_MAX_BEAT_PAGES beats."""
+    total = sum(len(b) for b in beats)
+    plan = []
+    for i, durs in enumerate(beats):
+        if not durs:
+            continue
+        if total <= _3D_MAX_BEAT_PAGES:
+            plan.extend((i, b, d) for b, d in enumerate(durs))
+        else:
+            plan.append((i, len(durs) - 1, durs[-1]))
+    if len(plan) > _3D_MAX_PAGES:
+        print(f"3d-slide PDF: {len(plan)} pages planned, keeping the first {_3D_MAX_PAGES}")
+        plan = plan[:_3D_MAX_PAGES]
+    return plan
+
+
+def _merge_line_runs(texts: list) -> list:
+    """3d-slide splits headlines into one span per word (data-split="word"),
+    with the spaces as separate whitespace-only text nodes that the shared
+    collector drops. Re-join consecutive runs that sit on the same rendered
+    line, inserting a space where the visual gap is word-sized, so PDF search
+    and copy see "Slidecast WebGL" rather than "SlidecastWebGL"."""
+    out = []
+    for t in texts:
+        prev = out[-1] if out else None
+        if prev is not None:
+            h = min(prev["h"], t["h"]) or 1.0
+            same_line = abs(prev["y"] - t["y"]) < 0.5 * h and abs(prev["h"] - t["h"]) < 0.5 * h
+            gap = t["x"] - (prev["x"] + prev["w"])
+            size = prev.get("fontSizePx", 16) or 16
+            if same_line and -0.1 * size <= gap <= 1.5 * size:
+                sep = " " if gap > 0.12 * size else ""
+                right = max(prev["x"] + prev["w"], t["x"] + t["w"])
+                top = min(prev["y"], t["y"])
+                bottom = max(prev["y"] + prev["h"], t["y"] + t["h"])
+                prev.update(text=prev["text"] + sep + t["text"], w=right - prev["x"], y=top, h=bottom - top)
+                continue
+        out.append(dict(t))
+    return out
+
+
+def _assemble_pdf(shots: list, per_page_texts: list, per_page_links: list) -> bytes:
+    import io
+    from PIL import Image
+    images = [Image.open(io.BytesIO(b)).convert("RGB") for b in shots]
+    out = io.BytesIO()
+    images[0].save(out, format="PDF", save_all=True, append_images=images[1:], resolution=96.0)
+    pdf = _overlay_text_layer(out.getvalue(), per_page_texts)
+    return _overlay_link_annotations(pdf, per_page_links)
+
+
+def _capture_3d_pdf(html_bytes: bytes) -> bytes:
+    """One screenshot page per planned frame, plus the same invisible text
+    layer and link annotations the html-slide path produces. Scene DOM lives
+    under .d-stage (1920x1080 design space; hidden scenes are display:none, so
+    the shared collector only sees the visible one)."""
+    from playwright.sync_api import sync_playwright
+    html_path = _write_temp_html(html_bytes)
+    try:
+        with sync_playwright() as p:
+            browser, page, beats = _open_3d(p, html_path)
+            shots, texts, links = [], [], []
+            t0 = time.monotonic()
+            try:
+                plan = _3d_pdf_plan(beats)
+                for k, (scene, beat, sec) in enumerate(plan):
+                    if shots and (time.monotonic() - t0 > _3D_PDF_BUDGET_S
+                                  or _time_left() < _3D_ASSEMBLY_RESERVE_S):
+                        print(f"3d-slide PDF: time budget reached, stopping at {k}/{len(plan)} pages")
+                        break
+                    _seek_3d(page, scene, beat, sec)
+                    shots.append(page.screenshot(type="png"))
+                    collected = page.evaluate(_COLLECT_JS, {"stage": ".d-stage", "root": ".d-stage"})
+                    texts.append(_merge_line_runs(collected["texts"]))
+                    links.append(collected["links"])
+            finally:
+                browser.close()
+        return _assemble_pdf(shots, texts, links)
+    finally:
+        try:
+            os.unlink(html_path)
+        except OSError:
+            pass
+
+
+def _try_3d(fn, html_bytes: bytes):
+    """Run a 3d capture; on failure log and return None so the caller falls
+    back to the generic path (a thumbnail of whatever the page shows is better
+    than no thumbnail)."""
+    try:
+        return fn(html_bytes)
+    except Exception as e:  # noqa: BLE001 - fallback is the point
+        print(f"3d-slide capture failed, falling back: {e!r}")
+        return None
+
+
 def capture_png(html_bytes: bytes) -> bytes:
     """Render the deck's first frame to a 1920x1080 PNG using headless Chromium.
 
@@ -30,6 +256,10 @@ def capture_png(html_bytes: bytes) -> bytes:
     function so the module remains importable without playwright (tests stub
     capture_png directly).
     """
+    if is_3d_deck(html_bytes):
+        png = _try_3d(_capture_3d_png, html_bytes)
+        if png is not None:
+            return png
     import tempfile
     from playwright.sync_api import sync_playwright
 
@@ -165,7 +395,9 @@ def _overlay_link_annotations(image_pdf: bytes, per_page_links: list) -> bytes:
         ph = float(page.mediabox.height)
         sx, sy = pw / STAGE_W, ph / STAGE_H
         for lk in (per_page_links[pi] if pi < len(per_page_links) else []):
-            href = lk["href"]
+            href = lk.get("href")
+            if not isinstance(href, str):
+                continue
             # Only external http(s) links become URI annotations. An in-deck
             # fragment link (#s10) resolves against the temporary file:// doc,
             # so emitting it as a URI would point at a deleted /tmp path — skip
@@ -202,6 +434,151 @@ def _overlay_link_annotations(image_pdf: bytes, per_page_links: list) -> bytes:
     return out.getvalue()
 
 
+# Per-page text/link collector, shared by the html-slide and 3d-slide PDF
+# paths. `a.stage` is the 1920x1080 design-space element (coordinates are
+# reported relative to it); `a.root` scopes which subtree is the current page.
+_COLLECT_JS = """(a) => {
+    const STAGE_W = 1920, STAGE_H = 1080;
+    const st = document.querySelector(a.stage).getBoundingClientRect();
+    const slide = document.querySelector(a.root);
+    const links = [...document.querySelectorAll(a.root + ' a[href]')]
+        .map(el => { const r = el.getBoundingClientRect();
+            // SVG <a>: href is an SVGAnimatedString, not a string.
+            const href = typeof el.href === 'string' ? el.href
+                : ((el.href && el.href.baseVal) || el.getAttribute('href') || '');
+            return { href, x: r.left - st.left, y: r.top - st.top,
+                     w: r.width, h: r.height }; })
+        .filter(o => o.w > 0 && o.h > 0);
+    const fullyHidden = el => {
+        for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+            const cs = getComputedStyle(e);
+            if (cs.display === 'none' || cs.visibility === 'hidden'
+                || parseFloat(cs.opacity) === 0) return true;
+            // Intersecting arbitrary clip-path shapes exactly is
+            // not worth it here: decks only use clip-path to hide
+            // content, so any non-none value counts as hidden.
+            if (cs.clipPath && cs.clipPath !== 'none') return true;
+        }
+        return false;
+    };
+    const unreadableStyle = el => {
+        const cs = getComputedStyle(el);
+        // color: transparent (any zero-alpha rgba) paints no glyphs.
+        const m = cs.color.match(/rgba?\\(([^)]+)\\)/);
+        if (m) {
+            const parts = m[1].split(',').map(v => parseFloat(v));
+            if (parts.length === 4 && parts[3] === 0) return true;
+        }
+        if (parseFloat(cs.fontSize) === 0) return true;
+        // text-indent:-9999px-style hiding. The -1000px cutoff
+        // keeps legitimate hanging indents (a few em at most)
+        // while catching the offscreen-hiding idiom.
+        if (parseFloat(cs.textIndent) <= -1000) return true;
+        return false;
+    };
+    // Visible clip window for an element, in viewport coords:
+    // the stage box (0,0,1920,1080 in stage space) intersected
+    // with every overflow-clipping ancestor's border box.
+    const clipWindow = el => {
+        const c = { left: st.left, top: st.top,
+                    right: st.left + STAGE_W, bottom: st.top + STAGE_H };
+        for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+            const cs = getComputedStyle(e);
+            if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
+                const r = e.getBoundingClientRect();
+                c.left = Math.max(c.left, r.left);
+                c.top = Math.max(c.top, r.top);
+                c.right = Math.min(c.right, r.right);
+                c.bottom = Math.min(c.bottom, r.bottom);
+            }
+        }
+        return c;
+    };
+    // Keep a line only when at least half its area survives
+    // clipping. Partially clipped lines stay whole (we do not
+    // split the string at the clip edge); below the 50%
+    // threshold the run is mostly hidden content, so we drop
+    // it rather than leak it into search. The threshold is a
+    // deliberate simplification: fully visible text always
+    // passes, fully clipped text never does, and the rare
+    // half-cropped line errs toward privacy over recall.
+    const visibleAfterClip = (r, c) => {
+        const w = Math.min(r.right, c.right) - Math.max(r.left, c.left);
+        const h = Math.min(r.bottom, c.bottom) - Math.max(r.top, c.top);
+        if (w <= 0 || h <= 0) return false;
+        return w * h >= 0.5 * (r.width * r.height);
+    };
+    // Split a text node into one run per rendered line box.
+    // Single-line nodes short-circuit to the whole-node rect
+    // (identical to measuring the node in one go). Multi-line
+    // nodes are scanned character by character, extending a
+    // Range; a jump in the char rect's top marks a line
+    // break. One rects call per character keeps this O(n).
+    const lineRuns = node => {
+        const whole = document.createRange();
+        whole.selectNodeContents(node);
+        const boxes = whole.getClientRects();
+        if (boxes.length === 0) return [];
+        if (boxes.length === 1) {
+            const r = boxes[0];
+            return [{ text: node.textContent.replace(/\\s+/g, ' ').trim(),
+                      left: r.left, top: r.top,
+                      right: r.right, bottom: r.bottom,
+                      width: r.width, height: r.height }];
+        }
+        const text = node.textContent;
+        const range = document.createRange();
+        const runs = [];
+        let cur = null;
+        for (let i = 0; i < text.length; i++) {
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            const rs = range.getClientRects();
+            if (!rs.length) continue;  // collapsed whitespace
+            const r = rs[0];
+            if (r.width <= 0 && r.height <= 0) continue;
+            if (cur && Math.abs(r.top - cur.top) < r.height / 2) {
+                cur.end = i + 1;
+                cur.left = Math.min(cur.left, r.left);
+                cur.right = Math.max(cur.right, r.right);
+                cur.bottom = Math.max(cur.bottom, r.bottom);
+            } else {
+                if (cur) runs.push(cur);
+                cur = { start: i, end: i + 1, top: r.top, left: r.left,
+                        right: r.right, bottom: r.bottom };
+            }
+        }
+        if (cur) runs.push(cur);
+        return runs.map(u => ({
+            text: text.slice(u.start, u.end).replace(/\\s+/g, ' ').trim(),
+            left: u.left, top: u.top, right: u.right, bottom: u.bottom,
+            width: u.right - u.left, height: u.bottom - u.top,
+        })).filter(u => u.text && u.width > 0 && u.height > 0);
+    };
+    const texts = [];
+    const walker = document.createTreeWalker(slide, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+        const raw = node.textContent;
+        if (!raw || !raw.trim()) continue;
+        const el = node.parentElement;
+        if (!el || fullyHidden(el) || unreadableStyle(el)) continue;
+        const fontSizePx = parseFloat(getComputedStyle(el).fontSize) || 16;
+        const clip = clipWindow(el);
+        for (const run of lineRuns(node)) {
+            if (!visibleAfterClip(run, clip)) continue;
+            texts.push({
+                text: run.text,
+                x: run.left - st.left, y: run.top - st.top,
+                w: run.width, h: run.height,
+                fontSizePx,
+            });
+        }
+    }
+    return { links, texts };
+}"""
+
+
 def capture_pdf(html_bytes: bytes) -> bytes:
     """Render each slide as an on-screen screenshot, assemble a PDF, then
     overlay an invisible text layer and clickable link annotations.
@@ -218,7 +595,15 @@ def capture_pdf(html_bytes: bytes) -> bytes:
     `_overlay_text_layer` — no rendered pixel changes.
     Falls back to Chromium print-to-PDF for decks without the
     html-slide .slide/#stage structure (that path already has real text).
+    3d-slide decks take their own path (see _capture_3d_pdf).
     """
+    if is_3d_deck(html_bytes):
+        if _time_left() < 2 * _3D_ASSEMBLY_RESERVE_S:
+            raise Render3DError("not enough time left for a 3d PDF")
+        pdf = _try_3d(_capture_3d_pdf, html_bytes)
+        if pdf is None:
+            raise Render3DError("3d PDF render failed")
+        return pdf
     import tempfile, io
     from playwright.sync_api import sync_playwright
     from PIL import Image
@@ -311,143 +696,7 @@ def capture_pdf(html_bytes: bytes) -> bytes:
                     # own style makes glyphs unreadable (transparent color,
                     # font-size:0, offscreen text-indent), and line rects
                     # clipped away by overflow ancestors or the stage bounds.
-                    collected = page.evaluate("""() => {
-                        const STAGE_W = 1920, STAGE_H = 1080;
-                        const st = document.getElementById('stage').getBoundingClientRect();
-                        const slide = document.querySelector('.slide.active');
-                        const links = [...document.querySelectorAll('.slide.active a[href]')]
-                            .map(a => { const r = a.getBoundingClientRect();
-                                return { href: a.href, x: r.left - st.left, y: r.top - st.top,
-                                         w: r.width, h: r.height }; })
-                            .filter(o => o.w > 0 && o.h > 0);
-                        const fullyHidden = el => {
-                            for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
-                                const cs = getComputedStyle(e);
-                                if (cs.display === 'none' || cs.visibility === 'hidden'
-                                    || parseFloat(cs.opacity) === 0) return true;
-                                // Intersecting arbitrary clip-path shapes exactly is
-                                // not worth it here: decks only use clip-path to hide
-                                // content, so any non-none value counts as hidden.
-                                if (cs.clipPath && cs.clipPath !== 'none') return true;
-                            }
-                            return false;
-                        };
-                        const unreadableStyle = el => {
-                            const cs = getComputedStyle(el);
-                            // color: transparent (any zero-alpha rgba) paints no glyphs.
-                            const m = cs.color.match(/rgba?\\(([^)]+)\\)/);
-                            if (m) {
-                                const parts = m[1].split(',').map(v => parseFloat(v));
-                                if (parts.length === 4 && parts[3] === 0) return true;
-                            }
-                            if (parseFloat(cs.fontSize) === 0) return true;
-                            // text-indent:-9999px-style hiding. The -1000px cutoff
-                            // keeps legitimate hanging indents (a few em at most)
-                            // while catching the offscreen-hiding idiom.
-                            if (parseFloat(cs.textIndent) <= -1000) return true;
-                            return false;
-                        };
-                        // Visible clip window for an element, in viewport coords:
-                        // the stage box (0,0,1920,1080 in stage space) intersected
-                        // with every overflow-clipping ancestor's border box.
-                        const clipWindow = el => {
-                            const c = { left: st.left, top: st.top,
-                                        right: st.left + STAGE_W, bottom: st.top + STAGE_H };
-                            for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
-                                const cs = getComputedStyle(e);
-                                if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
-                                    const r = e.getBoundingClientRect();
-                                    c.left = Math.max(c.left, r.left);
-                                    c.top = Math.max(c.top, r.top);
-                                    c.right = Math.min(c.right, r.right);
-                                    c.bottom = Math.min(c.bottom, r.bottom);
-                                }
-                            }
-                            return c;
-                        };
-                        // Keep a line only when at least half its area survives
-                        // clipping. Partially clipped lines stay whole (we do not
-                        // split the string at the clip edge); below the 50%
-                        // threshold the run is mostly hidden content, so we drop
-                        // it rather than leak it into search. The threshold is a
-                        // deliberate simplification: fully visible text always
-                        // passes, fully clipped text never does, and the rare
-                        // half-cropped line errs toward privacy over recall.
-                        const visibleAfterClip = (r, c) => {
-                            const w = Math.min(r.right, c.right) - Math.max(r.left, c.left);
-                            const h = Math.min(r.bottom, c.bottom) - Math.max(r.top, c.top);
-                            if (w <= 0 || h <= 0) return false;
-                            return w * h >= 0.5 * (r.width * r.height);
-                        };
-                        // Split a text node into one run per rendered line box.
-                        // Single-line nodes short-circuit to the whole-node rect
-                        // (identical to measuring the node in one go). Multi-line
-                        // nodes are scanned character by character, extending a
-                        // Range; a jump in the char rect's top marks a line
-                        // break. One rects call per character keeps this O(n).
-                        const lineRuns = node => {
-                            const whole = document.createRange();
-                            whole.selectNodeContents(node);
-                            const boxes = whole.getClientRects();
-                            if (boxes.length === 0) return [];
-                            if (boxes.length === 1) {
-                                const r = boxes[0];
-                                return [{ text: node.textContent.replace(/\\s+/g, ' ').trim(),
-                                          left: r.left, top: r.top,
-                                          right: r.right, bottom: r.bottom,
-                                          width: r.width, height: r.height }];
-                            }
-                            const text = node.textContent;
-                            const range = document.createRange();
-                            const runs = [];
-                            let cur = null;
-                            for (let i = 0; i < text.length; i++) {
-                                range.setStart(node, i);
-                                range.setEnd(node, i + 1);
-                                const rs = range.getClientRects();
-                                if (!rs.length) continue;  // collapsed whitespace
-                                const r = rs[0];
-                                if (r.width <= 0 && r.height <= 0) continue;
-                                if (cur && Math.abs(r.top - cur.top) < r.height / 2) {
-                                    cur.end = i + 1;
-                                    cur.left = Math.min(cur.left, r.left);
-                                    cur.right = Math.max(cur.right, r.right);
-                                    cur.bottom = Math.max(cur.bottom, r.bottom);
-                                } else {
-                                    if (cur) runs.push(cur);
-                                    cur = { start: i, end: i + 1, top: r.top, left: r.left,
-                                            right: r.right, bottom: r.bottom };
-                                }
-                            }
-                            if (cur) runs.push(cur);
-                            return runs.map(u => ({
-                                text: text.slice(u.start, u.end).replace(/\\s+/g, ' ').trim(),
-                                left: u.left, top: u.top, right: u.right, bottom: u.bottom,
-                                width: u.right - u.left, height: u.bottom - u.top,
-                            })).filter(u => u.text && u.width > 0 && u.height > 0);
-                        };
-                        const texts = [];
-                        const walker = document.createTreeWalker(slide, NodeFilter.SHOW_TEXT);
-                        let node;
-                        while ((node = walker.nextNode())) {
-                            const raw = node.textContent;
-                            if (!raw || !raw.trim()) continue;
-                            const el = node.parentElement;
-                            if (!el || fullyHidden(el) || unreadableStyle(el)) continue;
-                            const fontSizePx = parseFloat(getComputedStyle(el).fontSize) || 16;
-                            const clip = clipWindow(el);
-                            for (const run of lineRuns(node)) {
-                                if (!visibleAfterClip(run, clip)) continue;
-                                texts.push({
-                                    text: run.text,
-                                    x: run.left - st.left, y: run.top - st.top,
-                                    w: run.width, h: run.height,
-                                    fontSizePx,
-                                });
-                            }
-                        }
-                        return { links, texts };
-                    }""")
+                    collected = page.evaluate(_COLLECT_JS, {"stage": "#stage", "root": ".slide.active"})
                     per_page_links.append(collected["links"])
                     per_page_texts.append(collected["texts"])
             finally:
@@ -469,6 +718,9 @@ def capture_pdf(html_bytes: bytes) -> bytes:
 
 
 def handler(event, context=None):
+    global _deadline
+    _deadline = (time.monotonic() + context.get_remaining_time_in_millis() / 1000.0
+                 if context is not None else None)
     s3 = boto3.client("s3")
     repo = DeckRepo(os.environ["TABLE_NAME"])
     bucket = os.environ["BUCKET_NAME"]
@@ -499,7 +751,13 @@ def handler(event, context=None):
             s3.delete_object(Bucket=bucket, Key=tkey)
             continue
 
-        pdf = capture_pdf(html)
+        try:
+            pdf = capture_pdf(html)
+        except Render3DError as e:
+            # Thumbnail is recorded; leave pdfKey unset rather than storing a
+            # PDF of the WebGL notice. The viewer simply offers no PDF.
+            print(f"skip PDF for {key}: {e}")
+            continue
         pkey = dm.pdf_key(deck_id, n)
         s3.put_object(
             Bucket=bucket, Key=pkey, Body=pdf, ContentType="application/pdf",

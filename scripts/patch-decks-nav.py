@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Retrofit already-uploaded slide decks with the Slidecast postMessage bridge.
 
-Scans s3://<BucketName>/slides/**/index.html and public/**/index.html,
-injects a small navigation
-bridge shim in front of the html-slide engine's `fit(); show(cur);` call so
-the deck can be driven by a parent viewer via postMessage.
+Scans s3://<BucketName>/slides/**/index.html and public/**/index.html and
+injects a small navigation bridge shim so the deck can be driven by a parent
+viewer via postMessage:
 
-Idempotent: files containing the marker `/* slidecast-nav bridge */` are
-skipped. Files that do not contain the html-slide engine signature
-`fit(); show(cur);` are logged as "unsupported" and left untouched.
+- html-slide decks (engine signature `fit(); show(cur);`): SHIM goes in front
+  of that call.
+- 3d-slide decks (built output contains both `Deck.scene(` and `__deckReady`)
+  built before stage.js carried its native bridge: SHIM_3D is appended as a
+  <script> at the very end of the document. It drives
+  window.Deck and reports position as the global beat step.
+
+Idempotent: any file already containing "slidecast-nav" (either shim or a
+native bridge) is skipped. Files matching neither signature are logged as
+"unsupported" and left untouched.
 """
 
 from __future__ import annotations
@@ -43,6 +49,55 @@ SHIM = r"""/* slidecast-nav bridge */
 })();
 """
 
+MARKER_3D = "/* slidecast-nav bridge (3d-slide) */"
+SIGNATURES_3D = ("Deck.scene(", "__deckReady")
+
+SHIM_3D = r"""/* slidecast-nav bridge (3d-slide) */
+// When the deck plays inside a Slidecast iframe (sandboxed, opaque origin), the parent's nav overlay
+// sends {type:'slidecast-nav', action:'ping'|'next'|'prev'} and expects {type:'slidecast-state', cur, total}
+// back. Position is the global beat step (1-based) across the whole deck. No-op when not framed.
+(function () {
+  if (window.parent === window) return;
+  if (window.__slidecastNav3d) return; window.__slidecastNav3d = true; // one bridge per deck (native + injected shim)
+  function count(d) { return (d && d.beats && d.beats.length) || 1; }
+  function pos() {
+    var D = window.Deck; if (!D || !D.scenes || !D.scenes.length) return null;
+    var sc = D.scenes, m, si, bi = 0, total = 0, before = 0, cur = 1, i, k;
+    // runtime state when the build exposes Deck.beat; older builds: parse #scene-beat from the hash
+    if (typeof D.beat === 'number') { si = D.index | 0; bi = D.beat; }
+    else { m = /^#(\d+)(?:-(\d+))?/.exec(location.hash || ''); si = m ? +m[1] - 1 : (D.index | 0); if (m && m[2]) bi = +m[2] - 1; }
+    si = Math.max(0, Math.min(sc.length - 1, si));
+    for (i = 0; i < sc.length; i++) {
+      k = count(sc[i]);
+      if (i < si) before += k; else if (i === si) cur = before + Math.max(0, Math.min(k - 1, bi)) + 1;
+      total += k;
+    }
+    return { cur: cur, total: total };
+  }
+  function bc() {
+    try { var p = pos(); if (p) window.parent.postMessage({ type: 'slidecast-state', cur: p.cur, total: p.total }, '*'); } catch (e) {}
+  }
+  window.addEventListener('message', function (e) {
+    var d = e.data; if (e.source !== window.parent || !d || d.type !== 'slidecast-nav') return;
+    if (d.action === 'ping') bc();
+    else if ((d.action === 'next' || d.action === 'prev') && window.__deckReady && window.Deck) {
+      try { window.Deck.setAuto(false); if (d.action === 'next') window.Deck.next(); else window.Deck.prev(); } catch (er) {}
+      setTimeout(bc, 0);
+    }
+  });
+  // every move goes through history.replaceState (no hashchange), so broadcast after it
+  try {
+    var H = window.history, rs = H.replaceState;
+    H.replaceState = function () { var r = rs.apply(H, arguments); setTimeout(bc, 0); return r; };
+  } catch (e) {}
+  window.addEventListener('hashchange', bc);
+  // the loading bar can outlast the parent's ping window: announce once when the deck is ready
+  var tries = 0, iv = setInterval(function () {
+    if (window.__deckReady) { clearInterval(iv); bc(); } else if (++tries > 480) clearInterval(iv);
+  }, 250);
+})();
+"""
+
 
 def read_bucket_name() -> str:
     outputs_path = Path(__file__).resolve().parent.parent / "cdk-outputs.json"
@@ -57,6 +112,19 @@ def read_bucket_name() -> str:
 def build_patched(body: str) -> str:
     injection = SHIM + "      " + ENGINE_SIGNATURE
     return body.replace(ENGINE_SIGNATURE, injection, 1)
+
+
+def is_3d_slide_deck(body: str) -> bool:
+    return all(sig in body for sig in SIGNATURES_3D)
+
+
+def build_patched_3d(body: str) -> str:
+    """Append <script>SHIM_3D</script> at the very end of the document.
+
+    Not "before the last </body>": with the real </body> omitted, the last
+    match can sit inside a JS string and splicing there would break the
+    deck's script. After </html> the parser still runs it in <body>."""
+    return body + "<script>" + SHIM_3D + "</script>\n"
 
 
 def is_valid_html(body: str) -> bool:
@@ -90,7 +158,7 @@ def process(dry_run: bool) -> int:
                 if key.endswith("/index.html"):
                     keys.append(key)
 
-    counts = {"patch": 0, "skip": 0, "unsupported": 0, "invalid": 0}
+    counts = {"patch": 0, "patch-3d": 0, "skip": 0, "unsupported": 0, "invalid": 0}
     for key in keys:
         head = s3.head_object(Bucket=bucket, Key=key)
         cache_control = head.get("CacheControl")
@@ -102,9 +170,9 @@ def process(dry_run: bool) -> int:
             print(f"unsupported (non-utf8) {key}  ({e})")
             continue
 
-        # Skip if a bridge is already present in ANY form. Both the shim
-        # (with MARKER) and the native bridge that newer html-slide engines
-        # embed reference the "slidecast-nav" message type, so its mere
+        # Skip if a bridge is already present in ANY form. Both shims (MARKER,
+        # MARKER_3D) and the native bridges that newer html-slide engines and
+        # 3d-slide runtimes embed reference the "slidecast-nav" message type, so its mere
         # presence means a bridge is wired. Patching again would inject a
         # second bridge that double-broadcasts and double-advances.
         if "slidecast-nav" in body:
@@ -112,25 +180,30 @@ def process(dry_run: bool) -> int:
             print(f"skip-already-patched  {key}")
             continue
 
-        if ENGINE_SIGNATURE not in body:
+        if ENGINE_SIGNATURE in body:
+            kind, marker = "patch", MARKER
+            new_body = build_patched(body)
+        elif is_3d_slide_deck(body):
+            kind, marker = "patch-3d", MARKER_3D
+            new_body = build_patched_3d(body)
+        else:
             counts["unsupported"] += 1
             print(f"unsupported           {key}")
             continue
 
-        new_body = build_patched(body)
         if not is_valid_html(new_body):
             counts["invalid"] += 1
             print(f"invalid-skip          {key}")
             continue
 
-        if new_body == body or MARKER not in new_body:
+        if new_body == body or marker not in new_body:
             counts["invalid"] += 1
             print(f"invalid-noop          {key}")
             continue
 
         if dry_run:
-            counts["patch"] += 1
-            print(f"patch (dry-run)       {key}")
+            counts[kind] += 1
+            print(f"{kind + ' (dry-run)':<22}{key}")
             continue
 
         put_kwargs = {
@@ -146,12 +219,13 @@ def process(dry_run: bool) -> int:
             "CacheControl": cache_control or "no-cache",
         }
         s3.put_object(**put_kwargs)
-        counts["patch"] += 1
-        print(f"patch                 {key}")
+        counts[kind] += 1
+        print(f"{kind:<22}{key}")
 
     print()
     print(
-        f"Summary: patch={counts['patch']} skip={counts['skip']} "
+        f"Summary: patch={counts['patch']} patch-3d={counts['patch-3d']} "
+        f"skip={counts['skip']} "
         f"unsupported={counts['unsupported']} invalid={counts['invalid']}"
     )
     return 0

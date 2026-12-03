@@ -103,6 +103,8 @@ def test_handler_fills_pending_version_thumbnail(monkeypatch):
     monkeypatch.setenv("BUCKET_NAME", BUCKET)
     t = _load_thumbnail_handler()
     monkeypatch.setattr(t, "capture_png", lambda html: b"\x89PNG")
+    # Stub the PDF render too, or the handler launches a real browser.
+    monkeypatch.setattr(t, "capture_pdf", lambda html: b"%PDF-stub")
     from ddb import DeckRepo
     from deck_model import new_deck_item, add_pending_version
     repo = DeckRepo(TABLE, res)
